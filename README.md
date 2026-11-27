@@ -118,14 +118,16 @@ chmod +x deploy.sh
 What `deploy.sh` provisions automatically (idempotently):
 
 1.  Enables required APIs (`aiplatform`, `storage`, `run`, `cloudbuild`,
-    `artifactregistry`, `sheets`, `drive`, `iamcredentials`).
+    `artifactregistry`, `logging`, `sheets`, `drive`, `iamcredentials`).
 2.  Creates a private staging Cloud Storage bucket with Uniform Bucket-Level
     Access, Public Access Prevention, and automatic `--ttl-days` lifecycle
     deletion.
-3.  Creates a dedicated least-privilege Service Account
-    (`photosynthesis-runner@<PROJECT>.iam.gserviceaccount.com`) and grants
-    `roles/storage.objectUser` on the bucket to the Vertex AI Service Agent
-    (`service-<NUM>@gcp-sa-aiplatform.iam.gserviceaccount.com`).
+3.  Creates dedicated least-privilege Service Accounts —
+    `photosynthesis-runner@<PROJECT>.iam.gserviceaccount.com` for Cloud Run
+    runtime and `photosynthesis-builder@<PROJECT>.iam.gserviceaccount.com` for
+    regional Cloud Build (avoiding reliance on the default Compute Engine SA) —
+    and grants `roles/storage.objectUser` on the bucket to the Vertex AI Service
+    Agent (`service-<NUM>@gcp-sa-aiplatform.iam.gserviceaccount.com`).
 4.  Builds one multi-stage container image (compiling the
     zero-runtime-dependency TypeScript UI and packaging a slim Python runtime)
     and deploys both the **Cloud Run Web Service** (`photosynthesis`) and the

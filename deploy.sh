@@ -78,6 +78,8 @@ fi
 
 SA_ID="photosynthesis-runner"
 SA_EMAIL="${SA_ID}@${PROJECT_ID}.iam.gserviceaccount.com"
+BUILD_SA_ID="photosynthesis-builder"
+BUILD_SA_EMAIL="${BUILD_SA_ID}@${PROJECT_ID}.iam.gserviceaccount.com"
 IMAGE_URI="${REGION}-docker.pkg.dev/${PROJECT_ID}/${AR_REPO}/app:latest"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
@@ -101,17 +103,20 @@ gcloud services enable \
   run.googleapis.com \
   cloudbuild.googleapis.com \
   artifactregistry.googleapis.com \
+  logging.googleapis.com \
   sheets.googleapis.com \
   drive.googleapis.com \
   iamcredentials.googleapis.com \
   --project="${PROJECT_ID}" \
   --quiet
 
-echo "==> [3/8] Ensuring Vertex AI Service Agent identity exists..."
-gcloud beta services identity create \
-  --service=aiplatform.googleapis.com \
-  --project="${PROJECT_ID}" \
-  --quiet >/dev/null 2>&1 || true
+echo "==> [3/8] Ensuring Vertex AI and Cloud Build Service Agent identities exist..."
+for SERVICE_API in aiplatform.googleapis.com cloudbuild.googleapis.com; do
+  gcloud beta services identity create \
+    --service="${SERVICE_API}" \
+    --project="${PROJECT_ID}" \
+    --quiet >/dev/null 2>&1 || true
+done
 
 echo "==> [4/8] Ensuring Artifact Registry repository '${AR_REPO}' exists..."
 if ! gcloud artifacts repositories describe "${AR_REPO}" \
@@ -149,7 +154,7 @@ gcloud storage buckets update "gs://${BUCKET_NAME}" \
   --project="${PROJECT_ID}" \
   --quiet
 
-echo "==> [6/8] Configuring least-privilege Service Account '${SA_EMAIL}' and bucket IAM..."
+echo "==> [6/8] Configuring least-privilege runtime & Cloud Build Service Accounts..."
 if ! gcloud iam service-accounts describe "${SA_EMAIL}" --project="${PROJECT_ID}" >/dev/null 2>&1; then
   gcloud iam service-accounts create "${SA_ID}" \
     --display-name="Photosynthesis Cloud Run Runner" \
@@ -185,9 +190,49 @@ gcloud storage buckets add-iam-policy-binding "gs://${BUCKET_NAME}" \
   --project="${PROJECT_ID}" \
   --quiet >/dev/null
 
-echo "==> [7/8] Building container image '${IMAGE_URI}' via Cloud Build..."
+BUILD_SA_CREATED=0
+if ! gcloud iam service-accounts describe "${BUILD_SA_EMAIL}" --project="${PROJECT_ID}" >/dev/null 2>&1; then
+  gcloud iam service-accounts create "${BUILD_SA_ID}" \
+    --display-name="Photosynthesis Cloud Build Builder" \
+    --project="${PROJECT_ID}" \
+    --quiet
+  BUILD_SA_CREATED=1
+  sleep 8
+fi
+
+gcloud projects add-iam-policy-binding "${PROJECT_ID}" \
+  --member="serviceAccount:${BUILD_SA_EMAIL}" \
+  --role="roles/logging.logWriter" \
+  --condition=None \
+  --quiet >/dev/null
+
+gcloud artifacts repositories add-iam-policy-binding "${AR_REPO}" \
+  --location="${REGION}" \
+  --project="${PROJECT_ID}" \
+  --member="serviceAccount:${BUILD_SA_EMAIL}" \
+  --role="roles/artifactregistry.writer" \
+  --quiet >/dev/null
+
+for BUILD_BUCKET_ROLE in roles/storage.objectUser roles/storage.legacyBucketReader; do
+  gcloud storage buckets add-iam-policy-binding "gs://${BUCKET_NAME}" \
+    --member="serviceAccount:${BUILD_SA_EMAIL}" \
+    --role="${BUILD_BUCKET_ROLE}" \
+    --project="${PROJECT_ID}" \
+    --quiet >/dev/null
+done
+
+if [[ "${BUILD_SA_CREATED}" -eq 1 ]]; then
+  echo "    Waiting 15s for newly created Cloud Build Service Account IAM propagation..."
+  sleep 15
+fi
+
+echo "==> [7/8] Building container image '${IMAGE_URI}' via Cloud Build (${REGION})..."
 gcloud builds submit "${SCRIPT_DIR}" \
   --tag="${IMAGE_URI}" \
+  --region="${REGION}" \
+  --service-account="projects/${PROJECT_ID}/serviceAccounts/${BUILD_SA_EMAIL}" \
+  --gcs-source-staging-dir="gs://${BUCKET_NAME}/cloudbuild-source" \
+  --gcs-log-dir="gs://${BUCKET_NAME}/cloudbuild-logs" \
   --project="${PROJECT_ID}" \
   --quiet
 
