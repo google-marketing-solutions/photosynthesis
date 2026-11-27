@@ -1,0 +1,15 @@
+{
+  "name": "photosynthesis-frontend",
+  "private": true,
+  "version": "1.0.0",
+  "license": "Apache-2.0",
+  "type": "module",
+  "scripts": {
+    "build": "tsc",
+    "typecheck": "tsc --noEmit",
+    "test": "node --test app_test.ts"
+  },
+  "devDependencies": {
+    "typescript": "~6.0.3"
+  }
+}

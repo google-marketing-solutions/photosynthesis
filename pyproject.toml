@@ -1,0 +1,58 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     https://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+[build-system]
+requires = ["setuptools>=68.0.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "photosynthesis"
+version = "1.0.0"
+description = "Self-hosted Cloud Run Web App, Jobs, and CLI for GMC product image upscaling and category-routed studio/lifestyle image generation via Vertex AI Batch Inference."
+readme = "README.md"
+requires-python = ">=3.11"
+license = { text = "Apache-2.0" }
+authors = [{ name = "Google Marketing Solutions / gTech Ads" }]
+dependencies = [
+    "fastapi>=0.115.0,<1.0.0",
+    "uvicorn[standard]>=0.32.0,<1.0.0",
+    "python-multipart>=0.0.18,<1.0.0",
+    "pydantic>=2.9.0,<3.0.0",
+    "google-genai>=1.0.0,<2.0.0",
+    "google-cloud-storage>=2.18.0,<4.0.0",
+    "google-cloud-run>=0.10.0,<1.0.0",
+    "google-auth>=2.35.0,<3.0.0",
+    "gspread>=6.1.0,<7.0.0",
+    "pillow>=10.4.0,<12.0.0",
+    "requests>=2.32.0,<3.0.0",
+    "urllib3>=2.2.0,<3.0.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.3.0,<9.0.0",
+    "httpx>=0.27.0,<1.0.0",
+]
+
+[project.scripts]
+photosynthesis = "photosynthesis.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["photosynthesis*", "backend*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+python_files = ["test_*.py"]
