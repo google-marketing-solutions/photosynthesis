@@ -196,6 +196,9 @@
         </div>
       </div>
 
+      <!-- Live Probe Progress -->
+      <div id="probe-progress-card" class="card progress-card hidden" aria-live="polite"></div>
+
       <!-- Gap Sizing & Cost Summary -->
       <div id="gaps-card" class="card hidden">
         <div class="card-header">
@@ -262,6 +265,8 @@
           <button type="button" id="run-pilot-generate-btn" class="btn btn-primary">Run Step 3A: Studio &amp; Lifestyle Pilot</button>
         </div>
       </div>
+
+      <div id="pilot-progress-card" class="card progress-card hidden" aria-live="polite"></div>
 
       <div id="pilot-upscale-gallery-card" class="card hidden">
         <div class="card-header">
@@ -379,7 +384,22 @@
           </div>
         </div>
 
+        <div id="auto-refresh-bar" class="auto-refresh-bar">
+          <label class="toggle-label" for="auto-refresh-toggle">
+            <input type="checkbox" id="auto-refresh-toggle" checked>
+            <span>Auto-refresh every 12s while active</span>
+          </label>
+          <div id="auto-refresh-status" class="auto-refresh-status" aria-live="polite">
+            <span class="status-dot idle" aria-hidden="true"></span>
+            <span>Click "Refresh Status" to poll Vertex AI Batch jobs.</span>
+          </div>
+        </div>
+
+        <div id="export-progress-card" class="progress-card inline-progress hidden" aria-live="polite"></div>
+
         <div id="export-kpi-grid" class="kpi-grid"></div>
+
+        <div id="batch-steppers-container" class="batch-steppers-grid"></div>
 
         <div class="table-wrap">
           <table class="data-table">

@@ -319,4 +319,415 @@ describe('response parsers', () => {
     assert.equal(detail?.exportSummary?.zipFiles[0]?.imageCount, 16);
     assert.equal(TEST_ONLY.parseRunDetail(new Map()), null);
   });
+
+  it('parses worker status, progress response, and enriched batch steps', () => {
+    const progressPayload = TEST_ONLY.toFieldMap({
+      run_id: 'run-progress-01',
+      probed: true,
+      worker_status: {
+        step: 'pilot_generate',
+        job_type: 'pilot_generate',
+        status: 'running',
+        phase: 'pilot_generate',
+        message: 'Generating 2/5: SKU 12581210 — Lifestyle scene (Kogan 4K TV)',
+        current: 2,
+        total: 5,
+        percent: 40,
+        current_item: {
+          sku_id: '12581210',
+          title: 'Kogan 4K TV',
+          asset_label: 'Lifestyle scene',
+        },
+        started_at: '2026-11-28T00:10:00+00:00',
+        updated_at: '2026-11-28T00:10:25+00:00',
+        error: '',
+      },
+      pilot_generate: {
+        model: 'gemini-3.1-flash-image',
+        count: 1,
+        ok_assets: 1,
+        wall_sec: 12.4,
+        total_cost_usd: 0.134,
+        results: [
+          {
+            id: '12581210',
+            title: 'Kogan 4K TV',
+            profile_label: 'Electronics',
+            prompt_profile: 'electronics',
+            src_artifact_path: 'pilot_qa/src/12581210_orig.jpg',
+            src_dims: [800, 800],
+            assets: [
+              {
+                asset_type: 'lifestyle',
+                status: 'ok',
+                api_sec: 5.2,
+                cost_usd: 0.134,
+                out_artifact_path: 'pilot_qa/step5_generate/out.jpg',
+              },
+            ],
+          },
+        ],
+      },
+    });
+
+    const parsed = TEST_ONLY.parseProgressResponse(progressPayload);
+    assert.equal(parsed.runId, 'run-progress-01');
+    assert.equal(parsed.probed, true);
+    assert.equal(parsed.workerStatus?.step, 'pilot_generate');
+    assert.equal(parsed.workerStatus?.percent, 40);
+    assert.equal(parsed.workerStatus?.currentItem?.skuId, '12581210');
+    assert.equal(
+      parsed.workerStatus?.currentItem?.assetLabel,
+      'Lifestyle scene',
+    );
+    assert.equal(parsed.pilotGenerate?.okAssets, 1);
+    assert.equal(parsed.pilotUpscale, null);
+
+    const exportPayload = TEST_ONLY.toFieldMap({
+      any_running: true,
+      counts: {
+        main_upscaled_ok: 0,
+        additional_ok: 0,
+        lifestyle_ok: 0,
+        total_failed: 0,
+      },
+      total_cost_usd: 0,
+      upscale_batch: {
+        code: 'still_running',
+        stage: 'running',
+        stage_description: 'Running Gemini batch inference on Vertex AI.',
+        total_requests: 16,
+        completed_requests: 10,
+        succeeded_requests: 9,
+        failed_requests: 1,
+        elapsed_sec: 125,
+        is_active: true,
+        jobs: [
+          {
+            shard: 1,
+            state: 'JOB_STATE_RUNNING',
+            request_count: 16,
+            completion_stats: {
+              successful_count: 9,
+              failed_count: 1,
+              incomplete_count: 6,
+            },
+            start_time: '2026-11-28T00:00:00+00:00',
+            elapsed_sec: 125,
+          },
+        ],
+      },
+    });
+
+    const summary = TEST_ONLY.parseExportSummary(exportPayload);
+    assert.equal(summary.anyRunning, true);
+    assert.equal(summary.upscaleBatch?.stage, 'running');
+    assert.equal(summary.upscaleBatch?.completedRequests, 10);
+    assert.equal(summary.upscaleBatch?.elapsedSec, 125);
+    assert.equal(summary.upscaleBatch?.isActive, true);
+    assert.equal(summary.upscaleBatch?.jobs[0]?.successfulCount, 9);
+    assert.equal(summary.upscaleBatch?.jobs[0]?.failedCount, 1);
+  });
+});
+
+describe('progress & stepper formatting helpers', () => {
+  it('formats durations and timestamps cleanly', () => {
+    assert.equal(TEST_ONLY.formatDuration(0), '00:00');
+    assert.equal(TEST_ONLY.formatDuration(65), '01:05');
+    assert.equal(TEST_ONLY.formatDuration(3661), '1:01:01');
+    assert.equal(TEST_ONLY.formatDuration(-5), '00:00');
+    assert.equal(TEST_ONLY.parseTimestampMs(''), null);
+    assert.equal(TEST_ONLY.parseTimestampMs('not-a-date'), null);
+    assert.notEqual(
+      TEST_ONLY.parseTimestampMs('2026-11-28T00:10:00+00:00'),
+      null,
+    );
+  });
+
+  it('maps phases and batch stages to labels and 4-stage stepper states', () => {
+    assert.equal(TEST_ONLY.phaseToLabel('staging_sources'), 'Staging Sources');
+    assert.equal(TEST_ONLY.phaseToLabel('building_zips'), 'Building ZIPs');
+    assert.equal(TEST_ONLY.batchStageToMeta('queued').label, 'Queued');
+    assert.equal(
+      TEST_ONLY.batchStageToMeta('running').pillClass,
+      'pill pill-info',
+    );
+
+    assert.deepEqual(TEST_ONLY.computeBatchStepperStates(null), [
+      'pending',
+      'pending',
+      'pending',
+      'pending',
+    ]);
+    assert.deepEqual(
+      TEST_ONLY.computeBatchStepperStates({
+        code: 'still_running',
+        stage: 'queued',
+        stageDescription: '',
+        consoleUrl: '',
+        totalRequests: 10,
+        completedRequests: 0,
+        succeededRequests: 0,
+        failedRequests: 0,
+        elapsedSec: 30,
+        isActive: true,
+        jobs: [],
+      }),
+      ['done', 'active', 'pending', 'pending'],
+    );
+    assert.deepEqual(
+      TEST_ONLY.computeBatchStepperStates({
+        code: 'still_running',
+        stage: 'running',
+        stageDescription: '',
+        consoleUrl: '',
+        totalRequests: 10,
+        completedRequests: 4,
+        succeededRequests: 4,
+        failedRequests: 0,
+        elapsedSec: 60,
+        isActive: true,
+        jobs: [],
+      }),
+      ['done', 'done', 'active', 'pending'],
+    );
+    assert.deepEqual(
+      TEST_ONLY.computeBatchStepperStates({
+        code: 'ready',
+        stage: 'succeeded',
+        stageDescription: '',
+        consoleUrl: '',
+        totalRequests: 10,
+        completedRequests: 10,
+        succeededRequests: 10,
+        failedRequests: 0,
+        elapsedSec: 90,
+        isActive: false,
+        jobs: [],
+      }),
+      ['done', 'done', 'done', 'done'],
+    );
+    assert.deepEqual(
+      TEST_ONLY.computeBatchStepperStates({
+        code: 'failed',
+        stage: 'failed',
+        stageDescription: '',
+        consoleUrl: '',
+        totalRequests: 10,
+        completedRequests: 0,
+        succeededRequests: 0,
+        failedRequests: 10,
+        elapsedSec: 45,
+        isActive: false,
+        jobs: [
+          {
+            shard: 1,
+            jobName: 'projects/p/locations/global/batchPredictionJobs/1',
+            consoleUrl: '',
+            state: 'JOB_STATE_FAILED',
+            requestCount: 10,
+            successfulCount: 0,
+            failedCount: 10,
+            incompleteCount: 0,
+            createTime: '2026-11-28T00:00:00Z',
+            startTime: '2026-11-28T00:01:00Z',
+            updateTime: '2026-11-28T00:02:00Z',
+            endTime: '2026-11-28T00:02:00Z',
+            elapsedSec: 60,
+          },
+        ],
+      }),
+      ['done', 'done', 'failed', 'pending'],
+    );
+  });
+
+  it('enforces the https://console.cloud.google.com/ allowlist guard', () => {
+    const validVertexUrl =
+      'https://console.cloud.google.com/vertex-ai/locations/global/batch-predictions/123?project=demo';
+    const validRunUrl =
+      'https://console.cloud.google.com/run/jobs/executions/details/us-central1/exec-1/tasks?project=demo';
+
+    assert.equal(TEST_ONLY.sanitizeConsoleUrl(validVertexUrl), validVertexUrl);
+    assert.equal(
+      TEST_ONLY.sanitizeConsoleUrl(`  ${validRunUrl}  `),
+      validRunUrl,
+    );
+    assert.equal(TEST_ONLY.sanitizeConsoleUrl(''), '');
+    assert.equal(TEST_ONLY.sanitizeConsoleUrl('javascript:alert(1)'), '');
+    assert.equal(
+      TEST_ONLY.sanitizeConsoleUrl('https://evil.example.com/vertex-ai'),
+      '',
+    );
+    assert.equal(
+      TEST_ONLY.sanitizeConsoleUrl('http://console.cloud.google.com/run'),
+      '',
+    );
+    assert.equal(
+      TEST_ONLY.sanitizeConsoleUrl(
+        'https://console.cloud.google.com/run\nnewline',
+      ),
+      '',
+    );
+
+    const links = TEST_ONLY.buildWorkerConsoleLinks(validRunUrl, [
+      {shard: 1, jobName: 'job-1', consoleUrl: validVertexUrl},
+    ]);
+    assert.equal(links.length, 2);
+    assert.equal(
+      links[0]?.label,
+      'View Vertex AI Batch Job in Cloud Console ↗',
+    );
+    assert.equal(links[1]?.label, 'View Worker in Cloud Console ↗');
+
+    const ws = TEST_ONLY.parseWorkerStatus(
+      TEST_ONLY.toFieldMap({
+        step: 'submit_upscale',
+        status: 'completed',
+        console_url: 'javascript:alert(1)',
+        batch_console_urls: [
+          {shard: 1, job_name: 'j1', console_url: validVertexUrl},
+          {shard: 2, job_name: 'j2', console_url: 'https://evil.com/phish'},
+        ],
+      }),
+    );
+    assert.equal(ws.consoleUrl, '');
+    assert.equal(ws.batchConsoleUrls.length, 1);
+    assert.equal(ws.batchConsoleUrls[0]?.consoleUrl, validVertexUrl);
+  });
+
+  it('parses and updates URL run & step query parameters cleanly', () => {
+    assert.deepEqual(TEST_ONLY.parseUrlRunAndStep('?run=run-42&step=4'), {
+      runId: 'run-42',
+      step: 4,
+    });
+    assert.deepEqual(TEST_ONLY.parseUrlRunAndStep('?run=run-42&step=9'), {
+      runId: 'run-42',
+      step: null,
+    });
+    assert.deepEqual(TEST_ONLY.parseUrlRunAndStep(''), {
+      runId: '',
+      step: null,
+    });
+
+    assert.equal(
+      TEST_ONLY.buildUpdatedUrlSearch('?foo=bar', 'run-42', 3),
+      '?foo=bar&run=run-42&step=3',
+    );
+    assert.equal(
+      TEST_ONLY.buildUpdatedUrlSearch('?run=run-42&step=3', '', 1),
+      '?step=1',
+    );
+  });
+
+  it('hydrates per-step batch workers and persisted batch jobs cleanly', () => {
+    const validUrl =
+      'https://console.cloud.google.com/vertex-ai/locations/global/batch-predictions/99?project=demo';
+    const detail = TEST_ONLY.parseRunDetail(
+      TEST_ONLY.toFieldMap({
+        run: {
+          run_id: 'run-hydrate',
+          source_label: 'feed.csv',
+          target_w: 1500,
+          target_h: 1500,
+          fit_mode: 'pad',
+          upscale_model: 'gemini-3.1-flash-image',
+          generation_model: 'gemini-3.1-flash-image',
+          probed: true,
+        },
+        batch_workers: {
+          upscale: {
+            step: 'submit_upscale',
+            status: 'running',
+            phase: 'staging_sources',
+            is_stale: true,
+            stale_minutes: 25,
+          },
+          generate: {
+            step: 'submit_generate',
+            status: 'completed',
+            phase: 'completed',
+          },
+        },
+        upscale_batch_jobs: {
+          code: 'still_running',
+          stage: 'running',
+          is_active: true,
+          jobs: [
+            {
+              shard: 1,
+              job_name: 'projects/demo/locations/global/batchPredictionJobs/99',
+              console_url: validUrl,
+              state: 'JOB_STATE_RUNNING',
+              request_count: 10,
+            },
+          ],
+        },
+      }),
+    );
+
+    assert.notEqual(detail, null);
+    assert.equal(detail?.batchWorkers.upscale?.status, 'running');
+    assert.equal(detail?.batchWorkers.upscale?.isStale, true);
+    assert.equal(detail?.batchWorkers.upscale?.staleMinutes, 25);
+    assert.equal(detail?.batchWorkers.generate?.status, 'completed');
+    assert.equal(detail?.upscaleBatchJobs?.jobs[0]?.consoleUrl, validUrl);
+
+    const merged = TEST_ONLY.mergeExportSummaryWithPersistedJobs(
+      null,
+      detail?.upscaleBatchJobs ?? null,
+      null,
+    );
+    assert.notEqual(merged, null);
+    assert.equal(merged?.anyRunning, true);
+    assert.equal(merged?.upscaleBatch?.stage, 'running');
+  });
+
+  it('keeps independent per-step timers for upscale and generate batches', () => {
+    let nextTimerId = 100;
+    const clearedIds: number[] = [];
+    const prevWindow: unknown = Reflect.get(globalThis, 'window');
+    Reflect.set(globalThis, 'window', {
+      setTimeout: () => ++nextTimerId,
+      clearTimeout: (id: number) => {
+        clearedIds.push(id);
+      },
+      clearInterval: () => undefined,
+    });
+
+    try {
+      TEST_ONLY.clearAllTimers();
+      TEST_ONLY.wizardState.activeRunId = 'run-timers';
+      TEST_ONLY.scheduleBatchStagePoll('run-timers', 'upscale', 1000, 5);
+      TEST_ONLY.scheduleBatchStagePoll('run-timers', 'generate', 1000, 5);
+
+      assert.equal(TEST_ONLY.wizardState.batchStageTimers.size, 2);
+      const upTimer = TEST_ONLY.wizardState.batchStageTimers.get('upscale');
+      const genTimer = TEST_ONLY.wizardState.batchStageTimers.get('generate');
+      assert.notEqual(upTimer, undefined);
+      assert.notEqual(genTimer, undefined);
+      assert.notEqual(upTimer, genTimer);
+
+      // Clearing upscale must NOT cancel generate.
+      TEST_ONLY.clearBatchStageTimer('upscale');
+      assert.equal(
+        TEST_ONLY.wizardState.batchStageTimers.has('upscale'),
+        false,
+      );
+      assert.equal(
+        TEST_ONLY.wizardState.batchStageTimers.get('generate'),
+        genTimer,
+      );
+
+      TEST_ONLY.clearAllTimers();
+      assert.equal(TEST_ONLY.wizardState.batchStageTimers.size, 0);
+      assert.equal(clearedIds.length, 2);
+    } finally {
+      TEST_ONLY.wizardState.activeRunId = '';
+      if (prevWindow === undefined) {
+        Reflect.deleteProperty(globalThis, 'window');
+      } else {
+        Reflect.set(globalThis, 'window', prevWindow);
+      }
+    }
+  });
 });

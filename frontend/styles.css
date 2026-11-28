@@ -633,11 +633,421 @@ code {
 
 .status-note {
   margin-top: 14px;
-  padding: 10px 12px;
-  border-radius: 8px;
+  padding: 12px 14px;
+  border-radius: 10px;
   background: var(--info-bg);
   color: var(--info-fg);
   font-size: 13px;
+  border: 1px solid #c6dafc;
+}
+
+.status-note.state-ok {
+  background: var(--success-bg);
+  color: var(--success-fg);
+  border-color: #b7e1cd;
+}
+
+.status-note.state-error {
+  background: var(--danger-bg);
+  color: var(--danger-fg);
+  border-color: #f4b4ae;
+}
+
+/* Real-time progress cards & CSS animations */
+@keyframes pulse-dot {
+  0%, 100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+  50% {
+    opacity: 0.45;
+    transform: scale(0.82);
+  }
+}
+
+@keyframes pulse-ring {
+  0% {
+    box-shadow: 0 0 0 0 rgba(26, 115, 232, 0.45);
+  }
+  70% {
+    box-shadow: 0 0 0 8px rgba(26, 115, 232, 0);
+  }
+  100% {
+    box-shadow: 0 0 0 0 rgba(26, 115, 232, 0);
+  }
+}
+
+@keyframes progress-shimmer {
+  0% {
+    background-position: 200% 0;
+  }
+  100% {
+    background-position: -200% 0;
+  }
+}
+
+@keyframes indeterminate-slide {
+  0% {
+    transform: translateX(-100%);
+  }
+  100% {
+    transform: translateX(260%);
+  }
+}
+
+.progress-card {
+  border-left: 4px solid var(--primary);
+  background: var(--surface);
+}
+
+.progress-card.state-ok {
+  border-left-color: var(--success-fg);
+}
+
+.progress-card.state-error {
+  border-left-color: var(--danger-fg);
+}
+
+.inline-progress {
+  border: 1px solid var(--border);
+  border-left: 4px solid var(--primary);
+  border-radius: 10px;
+  padding: 14px 16px;
+  margin: 12px 0 14px;
+  background: #fafcff;
+}
+
+.progress-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  margin-bottom: 10px;
+}
+
+.progress-title-group {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  flex-wrap: wrap;
+}
+
+.progress-title {
+  font-weight: 700;
+  font-size: 14.5px;
+  color: var(--text);
+}
+
+.progress-meta-right {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.status-dot {
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  display: inline-block;
+  flex-shrink: 0;
+}
+
+.status-dot.active {
+  background: var(--primary);
+  animation: pulse-dot 1.4s ease-in-out infinite;
+}
+
+.status-dot.ok {
+  background: var(--success-fg);
+}
+
+.status-dot.error {
+  background: var(--danger-fg);
+}
+
+.status-dot.idle {
+  background: #9aa5b5;
+}
+
+.progress-track {
+  position: relative;
+  height: 9px;
+  width: 100%;
+  border-radius: 999px;
+  background: var(--surface-alt);
+  overflow: hidden;
+  border: 1px solid var(--border);
+}
+
+.progress-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: linear-gradient(
+    90deg,
+    var(--primary) 0%,
+    #4f97f5 50%,
+    var(--primary) 100%
+  );
+  background-size: 200% 100%;
+  transition: width 0.35s ease;
+  animation: progress-shimmer 2.2s linear infinite;
+}
+
+.progress-fill.indeterminate {
+  width: 38%;
+  animation: indeterminate-slide 1.5s ease-in-out infinite;
+}
+
+.progress-fill.done {
+  background: var(--success-fg);
+  animation: none;
+}
+
+.progress-fill.error {
+  background: var(--danger-fg);
+  animation: none;
+}
+
+.progress-fill.warn {
+  background: var(--warn-fg);
+  animation: none;
+}
+
+.progress-foot {
+  margin-top: 9px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.progress-message {
+  font-size: 13px;
+  color: var(--text);
+}
+
+.progress-sub-note {
+  font-size: 12px;
+  color: var(--muted);
+  margin-top: 4px;
+}
+
+.progress-actions {
+  margin-top: 10px;
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+/* Step 4 Auto-Refresh Bar & 4-Stage Batch Steppers */
+.auto-refresh-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 10px 14px;
+  border-radius: 10px;
+  background: var(--surface-alt);
+  border: 1px solid var(--border);
+  margin-bottom: 14px;
+  font-size: 12.5px;
+}
+
+.toggle-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-weight: 600;
+  color: var(--text);
+  cursor: pointer;
+}
+
+.auto-refresh-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  color: var(--muted);
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+}
+
+.batch-steppers-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 14px;
+  margin-top: 16px;
+}
+
+.batch-stage-card {
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 14px 16px;
+  background: #fcfdff;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.batch-stage-card.stage-active {
+  border-color: #a9c7f8;
+  background: #f8fbff;
+}
+
+.batch-stage-card.stage-ok {
+  border-color: #b7e1cd;
+}
+
+.batch-stage-card.stage-error {
+  border-color: #f4b4ae;
+}
+
+.batch-stage-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.batch-stage-title {
+  font-weight: 700;
+  font-size: 14px;
+  color: var(--text);
+}
+
+.batch-stage-badges {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.batch-elapsed {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.mini-stepper {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 6px;
+  align-items: start;
+}
+
+.mini-step {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+  gap: 5px;
+  position: relative;
+}
+
+.mini-step-circle {
+  width: 24px;
+  height: 24px;
+  border-radius: 50%;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 11.5px;
+  font-weight: 700;
+  border: 2px solid var(--border);
+  background: var(--surface);
+  color: var(--muted);
+}
+
+.mini-step.done .mini-step-circle {
+  background: var(--success-fg);
+  border-color: var(--success-fg);
+  color: #fff;
+}
+
+.mini-step.active .mini-step-circle {
+  background: var(--primary);
+  border-color: var(--primary);
+  color: #fff;
+  animation: pulse-ring 1.8s ease-out infinite;
+}
+
+.mini-step.failed .mini-step-circle {
+  background: var(--danger-fg);
+  border-color: var(--danger-fg);
+  color: #fff;
+}
+
+.mini-step-label {
+  font-size: 11px;
+  line-height: 1.25;
+  color: var(--muted);
+  font-weight: 600;
+}
+
+.mini-step.active .mini-step-label {
+  color: var(--info-fg);
+}
+
+.mini-step.done .mini-step-label {
+  color: var(--success-fg);
+}
+
+.mini-step.failed .mini-step-label {
+  color: var(--danger-fg);
+}
+
+.batch-shard-summary {
+  font-size: 12px;
+  color: var(--muted);
+  background: var(--surface-alt);
+  border-radius: 7px;
+  padding: 7px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.batch-shard-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.console-link {
+  color: var(--primary);
+  font-weight: 600;
+  font-size: 12px;
+  text-decoration: none;
+  white-space: nowrap;
+}
+
+.console-link:hover {
+  text-decoration: underline;
+  color: var(--primary-hover);
+}
+
+.table-shard-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.table-shard-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
 }
 
 .deliverables-box {
@@ -758,7 +1168,21 @@ code {
   .stepper,
   .four-col,
   .two-col,
-  .two-card-grid {
+  .two-card-grid,
+  .batch-steppers-grid {
     grid-template-columns: 1fr;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .status-dot.active,
+  .progress-fill,
+  .progress-fill.indeterminate,
+  .mini-step.active .mini-step-circle {
+    animation: none;
+  }
+
+  .progress-fill {
+    transition: none;
   }
 }

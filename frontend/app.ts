@@ -145,15 +145,82 @@ interface PilotGenerateResult {
   readonly results: readonly PilotGenerateSku[];
 }
 
+type StepperNodeState = 'done' | 'active' | 'failed' | 'pending';
+
 interface BatchShardInfo {
   readonly shard: number;
+  readonly jobName: string;
+  readonly consoleUrl: string;
   readonly state: string;
   readonly requestCount: number;
+  readonly successfulCount: number;
+  readonly failedCount: number;
+  readonly incompleteCount: number;
+  readonly createTime: string;
+  readonly startTime: string;
+  readonly updateTime: string;
+  readonly endTime: string;
+  readonly elapsedSec: number;
 }
 
 interface BatchStepInfo {
   readonly code: string;
+  readonly stage: string;
+  readonly stageDescription: string;
+  readonly consoleUrl: string;
+  readonly totalRequests: number;
+  readonly completedRequests: number;
+  readonly succeededRequests: number;
+  readonly failedRequests: number;
+  readonly elapsedSec: number;
+  readonly isActive: boolean;
   readonly jobs: readonly BatchShardInfo[];
+}
+
+interface BatchConsoleUrlEntry {
+  readonly shard: number;
+  readonly jobName: string;
+  readonly consoleUrl: string;
+}
+
+interface WorkerCurrentItem {
+  readonly skuId: string;
+  readonly title: string;
+  readonly assetLabel: string;
+}
+
+interface WorkerStatus {
+  readonly step: string;
+  readonly status: string;
+  readonly phase: string;
+  readonly message: string;
+  readonly current: number;
+  readonly total: number;
+  readonly percent: number | null;
+  readonly currentItem: WorkerCurrentItem | null;
+  readonly consoleUrl: string;
+  readonly batchConsoleUrls: readonly BatchConsoleUrlEntry[];
+  readonly startedAt: string;
+  readonly updatedAt: string;
+  readonly error: string;
+  readonly isStale: boolean;
+  readonly staleMinutes: number;
+}
+
+interface BatchWorkersState {
+  readonly upscale: WorkerStatus | null;
+  readonly generate: WorkerStatus | null;
+}
+
+interface ProgressResponse {
+  readonly runId: string;
+  readonly probed: boolean;
+  readonly workerStatus: WorkerStatus | null;
+  readonly batchWorkers: BatchWorkersState;
+  readonly upscaleBatchJobs: BatchStepInfo | null;
+  readonly generateBatchJobs: BatchStepInfo | null;
+  readonly pilotUpscale: PilotUpscaleResult | null;
+  readonly pilotGenerate: PilotGenerateResult | null;
 }
 
 interface ManifestInfo {
@@ -169,6 +236,7 @@ interface ZipArchiveInfo {
 }
 
 interface ExportSummary {
+  readonly anyRunning: boolean;
   readonly mainUpscaledOk: number;
   readonly additionalOk: number;
   readonly lifestyleOk: number;
@@ -185,7 +253,11 @@ interface RunDetailResponse {
   readonly run: RunMetadata;
   readonly pilotUpscale: PilotUpscaleResult | null;
   readonly pilotGenerate: PilotGenerateResult | null;
+  readonly upscaleBatchJobs: BatchStepInfo | null;
+  readonly generateBatchJobs: BatchStepInfo | null;
   readonly exportSummary: ExportSummary | null;
+  readonly workerStatusObj: WorkerStatus | null;
+  readonly batchWorkers: BatchWorkersState;
   readonly workerStatus: string;
   readonly workerError: string;
 }
@@ -194,8 +266,48 @@ interface WizardState {
   sourceMode: SourceMode;
   selectedFile: File | null;
   activeRunId: string;
+  activeStep: number;
+  initialUrlHydrated: boolean;
+  runLoadVersion: number;
   pendingConfirmAction: (() => Promise<void>) | null;
   probeTimerId: number | null;
+  pilotTimerId: number | null;
+  pilotInFlight: boolean;
+  batchStageTimers: Map<PilotStep, number>;
+  exportTimerId: number | null;
+  exportInFlight: boolean;
+  autoRefreshTimerId: number | null;
+  autoRefreshUserDisabled: boolean;
+  elapsedTickerId: number | null;
+  elapsedAnchors: Map<string, number>;
+}
+
+interface ProgressCardAction {
+  readonly label: string;
+  readonly className: string;
+  readonly onClick: () => void;
+}
+
+interface ProgressCardLink {
+  readonly label: string;
+  readonly url: string;
+  readonly className?: string;
+}
+
+interface ProgressCardRenderOptions {
+  readonly title: string;
+  readonly phase: string;
+  readonly status: 'queued' | 'running' | 'completed' | 'failed';
+  readonly message: string;
+  readonly current: number;
+  readonly total: number;
+  readonly percent: number | null;
+  readonly currentItem: WorkerCurrentItem | null;
+  readonly startedAtMs: number | null;
+  readonly subNote?: string;
+  readonly links?: readonly ProgressCardLink[];
+  readonly action?: ProgressCardAction;
+  readonly isInlineBox?: boolean;
 }
 
 class ApiRequestError extends Error {
@@ -215,19 +327,35 @@ class ApiRequestError extends Error {
 }
 
 const TOAST_DURATION_MS = 4500;
-const PROBE_POLL_INTERVAL_MS = 2500;
-const PROBE_MAX_ATTEMPTS = 60;
+const PROBE_POLL_INTERVAL_MS = 1500;
+const PROBE_MAX_ATTEMPTS = 120;
+const PILOT_POLL_INTERVAL_MS = 1500;
+const BATCH_STAGE_POLL_INTERVAL_MS = 2000;
+const BATCH_STAGE_MAX_ATTEMPTS = 300;
+const EXPORT_POLL_INTERVAL_MS = 1500;
+const STEP4_AUTO_REFRESH_MS = 12000;
+const ELAPSED_TICK_MS = 1000;
 const MAX_DISPLAYED_ISSUES = 100;
 const DEFAULT_PILOT_COUNT = 5;
 
+const BATCH_STEPPER_LABELS: readonly string[] = [
+  'Staging & Upload',
+  'Vertex AI Queue',
+  'Running Inference',
+  'Unpack & Ready',
+];
+
 const RESETTABLE_PANEL_IDS: readonly string[] = [
   'validation-card',
+  'probe-progress-card',
   'gaps-card',
   'preflight-result',
+  'pilot-progress-card',
   'pilot-upscale-gallery-card',
   'pilot-generate-gallery-card',
   'upscale-batch-status-box',
   'gen-batch-status-box',
+  'export-progress-card',
   'deliverables-section',
 ];
 
@@ -235,8 +363,20 @@ const wizardState: WizardState = {
   sourceMode: 'csv',
   selectedFile: null,
   activeRunId: '',
+  activeStep: 1,
+  initialUrlHydrated: false,
+  runLoadVersion: 0,
   pendingConfirmAction: null,
   probeTimerId: null,
+  pilotTimerId: null,
+  pilotInFlight: false,
+  batchStageTimers: new Map<PilotStep, number>(),
+  exportTimerId: null,
+  exportInFlight: false,
+  autoRefreshTimerId: null,
+  autoRefreshUserDisabled: false,
+  elapsedTickerId: null,
+  elapsedAnchors: new Map<string, number>(),
 };
 
 let initialized = false;
@@ -279,6 +419,14 @@ function readNumber(
 ): number {
   const value = fields.get(key);
   return typeof value === 'number' && Number.isFinite(value) ? value : fallback;
+}
+
+function readNumberOrNull(
+  fields: ReadonlyMap<string, unknown>,
+  key: string,
+): number | null {
+  const value = fields.get(key);
+  return typeof value === 'number' && Number.isFinite(value) ? value : null;
 }
 
 function readBoolean(
@@ -553,21 +701,208 @@ function parsePilotGenerate(
   };
 }
 
+const CLOUD_CONSOLE_PREFIX = 'https://console.cloud.google.com/';
+
+function sanitizeConsoleUrl(rawUrl: string): string {
+  const trimmed = rawUrl.trim();
+  if (!trimmed.startsWith(CLOUD_CONSOLE_PREFIX)) {
+    return '';
+  }
+  if (/[\s\u0000-\u001f]/.test(trimmed)) {
+    return '';
+  }
+  return trimmed;
+}
+
+function createConsoleLink(
+  rawUrl: string,
+  label: string,
+  className = 'console-link',
+): HTMLAnchorElement | null {
+  const safeUrl = sanitizeConsoleUrl(rawUrl);
+  if (!safeUrl) return null;
+  const link = document.createElement('a');
+  link.href = safeUrl;
+  link.target = '_blank';
+  link.rel = 'noopener noreferrer';
+  link.className = className;
+  link.textContent = label;
+  return link;
+}
+
+function inferBatchStageFromCode(code: string): string {
+  switch (code) {
+    case 'ready':
+      return 'succeeded';
+    case 'still_running':
+      return 'running';
+    case 'failed':
+      return 'failed';
+    default:
+      return 'not_submitted';
+  }
+}
+
 function parseBatchStepInfo(
   fields: ReadonlyMap<string, unknown>,
 ): BatchStepInfo {
   const jobs: BatchShardInfo[] = [];
+  let sumReq = 0;
+  let sumSucc = 0;
+  let sumFail = 0;
   for (const entry of readArray(fields, 'jobs')) {
     const jobMap = toFieldMap(entry);
+    const compStats = readMapOrNull(jobMap, 'completion_stats');
+    const legacyStats = readMapOrNull(jobMap, 'stats');
+    const requestCount = readNumber(jobMap, 'request_count');
+    const successfulCount =
+      compStats != null
+        ? readNumber(compStats, 'successful_count')
+        : legacyStats != null
+          ? readNumber(legacyStats, 'succeeded')
+          : 0;
+    const failedCount =
+      compStats != null
+        ? readNumber(compStats, 'failed_count')
+        : legacyStats != null
+          ? readNumber(legacyStats, 'failed')
+          : 0;
+    const incompleteCount =
+      compStats != null
+        ? readNumber(compStats, 'incomplete_count')
+        : legacyStats != null
+          ? readNumber(legacyStats, 'incomplete', requestCount)
+          : requestCount;
+    sumReq += requestCount;
+    sumSucc += successfulCount;
+    sumFail += failedCount;
     jobs.push({
       shard: readNumber(jobMap, 'shard'),
+      jobName: readString(jobMap, 'job_name'),
+      consoleUrl: sanitizeConsoleUrl(readString(jobMap, 'console_url')),
       state: readString(jobMap, 'state'),
-      requestCount: readNumber(jobMap, 'request_count'),
+      requestCount,
+      successfulCount,
+      failedCount,
+      incompleteCount,
+      createTime: readString(jobMap, 'create_time'),
+      startTime: readString(jobMap, 'start_time'),
+      updateTime: readString(jobMap, 'update_time'),
+      endTime: readString(jobMap, 'end_time'),
+      elapsedSec: readNumber(jobMap, 'elapsed_sec'),
     });
   }
+  const code = readString(fields, 'code', 'not_submitted');
+  const stage = readString(fields, 'stage') || inferBatchStageFromCode(code);
+  const totalRequests = readNumber(fields, 'total_requests', sumReq);
+  const succeededRequests = readNumber(fields, 'succeeded_requests', sumSucc);
+  const failedRequests = readNumber(fields, 'failed_requests', sumFail);
+  const completedRequests = readNumber(
+    fields,
+    'completed_requests',
+    succeededRequests + failedRequests,
+  );
+  const isActive = readBoolean(
+    fields,
+    'is_active',
+    stage === 'queued' || stage === 'running' || code === 'still_running',
+  );
   return {
-    code: readString(fields, 'code', 'not_submitted'),
+    code,
+    stage,
+    stageDescription: readString(fields, 'stage_description'),
+    consoleUrl: sanitizeConsoleUrl(readString(fields, 'console_url')),
+    totalRequests,
+    completedRequests,
+    succeededRequests,
+    failedRequests,
+    elapsedSec: readNumber(fields, 'elapsed_sec'),
+    isActive,
     jobs,
+  };
+}
+
+function parseWorkerStatus(fields: ReadonlyMap<string, unknown>): WorkerStatus {
+  const itemMap = readMapOrNull(fields, 'current_item');
+  const currentItem: WorkerCurrentItem | null =
+    itemMap != null
+      ? {
+          skuId: readString(itemMap, 'sku_id'),
+          title: readString(itemMap, 'title'),
+          assetLabel: readString(itemMap, 'asset_label'),
+        }
+      : null;
+  const batchConsoleUrls: BatchConsoleUrlEntry[] = [];
+  for (const entry of readArray(fields, 'batch_console_urls')) {
+    const entryMap = toFieldMap(entry);
+    const safeUrl = sanitizeConsoleUrl(readString(entryMap, 'console_url'));
+    if (safeUrl) {
+      batchConsoleUrls.push({
+        shard: readNumber(entryMap, 'shard'),
+        jobName: readString(entryMap, 'job_name'),
+        consoleUrl: safeUrl,
+      });
+    }
+  }
+  const step =
+    readString(fields, 'step') ||
+    readString(fields, 'job_type') ||
+    readString(fields, 'action');
+  return {
+    step,
+    status: readString(fields, 'status'),
+    phase: readString(fields, 'phase'),
+    message: readString(fields, 'message'),
+    current: readNumber(fields, 'current'),
+    total: readNumber(fields, 'total'),
+    percent: readNumberOrNull(fields, 'percent'),
+    currentItem,
+    consoleUrl: sanitizeConsoleUrl(readString(fields, 'console_url')),
+    batchConsoleUrls,
+    startedAt: readString(fields, 'started_at'),
+    updatedAt: readString(fields, 'updated_at'),
+    error: readString(fields, 'error'),
+    isStale: readBoolean(fields, 'is_stale'),
+    staleMinutes: readNumber(fields, 'stale_minutes'),
+  };
+}
+
+function parseBatchWorkers(
+  fields: ReadonlyMap<string, unknown>,
+): BatchWorkersState {
+  const bwMap = readMapOrNull(fields, 'batch_workers');
+  if (bwMap == null) {
+    return {upscale: null, generate: null};
+  }
+  const upscaleMap = readMapOrNull(bwMap, 'upscale');
+  const generateMap = readMapOrNull(bwMap, 'generate');
+  return {
+    upscale: upscaleMap != null ? parseWorkerStatus(upscaleMap) : null,
+    generate: generateMap != null ? parseWorkerStatus(generateMap) : null,
+  };
+}
+
+function parseProgressResponse(
+  fields: ReadonlyMap<string, unknown>,
+): ProgressResponse {
+  const workerMap = readMapOrNull(fields, 'worker_status');
+  const upscaleJobsMap = readMapOrNull(fields, 'upscale_batch_jobs');
+  const generateJobsMap = readMapOrNull(fields, 'generate_batch_jobs');
+  const pilotUpscaleMap = readMapOrNull(fields, 'pilot_upscale');
+  const pilotGenerateMap = readMapOrNull(fields, 'pilot_generate');
+  return {
+    runId: readString(fields, 'run_id'),
+    probed: readBoolean(fields, 'probed'),
+    workerStatus: workerMap != null ? parseWorkerStatus(workerMap) : null,
+    batchWorkers: parseBatchWorkers(fields),
+    upscaleBatchJobs:
+      upscaleJobsMap != null ? parseBatchStepInfo(upscaleJobsMap) : null,
+    generateBatchJobs:
+      generateJobsMap != null ? parseBatchStepInfo(generateJobsMap) : null,
+    pilotUpscale:
+      pilotUpscaleMap != null ? parsePilotUpscale(pilotUpscaleMap) : null,
+    pilotGenerate:
+      pilotGenerateMap != null ? parsePilotGenerate(pilotGenerateMap) : null,
   };
 }
 
@@ -591,7 +926,17 @@ function parseExportSummary(
       });
     }
   }
+  const upscaleBatch =
+    upscaleMap != null ? parseBatchStepInfo(upscaleMap) : null;
+  const generateBatch =
+    generateMap != null ? parseBatchStepInfo(generateMap) : null;
+  const anyRunning = readBoolean(
+    fields,
+    'any_running',
+    Boolean(upscaleBatch?.isActive || generateBatch?.isActive),
+  );
   return {
+    anyRunning,
     mainUpscaledOk:
       countsMap != null ? readNumber(countsMap, 'main_upscaled_ok') : 0,
     additionalOk:
@@ -599,8 +944,8 @@ function parseExportSummary(
     lifestyleOk: countsMap != null ? readNumber(countsMap, 'lifestyle_ok') : 0,
     totalFailed: countsMap != null ? readNumber(countsMap, 'total_failed') : 0,
     totalCostUsd: readNumber(fields, 'total_cost_usd'),
-    upscaleBatch: upscaleMap != null ? parseBatchStepInfo(upscaleMap) : null,
-    generateBatch: generateMap != null ? parseBatchStepInfo(generateMap) : null,
+    upscaleBatch,
+    generateBatch,
     manifest:
       manifestMap != null
         ? {
@@ -620,17 +965,27 @@ function parseRunDetail(
   if (runMap == null) return null;
   const pilotUpscaleMap = readMapOrNull(fields, 'pilot_upscale');
   const pilotGenerateMap = readMapOrNull(fields, 'pilot_generate');
+  const upscaleJobsMap = readMapOrNull(fields, 'upscale_batch_jobs');
+  const generateJobsMap = readMapOrNull(fields, 'generate_batch_jobs');
   const exportMap = readMapOrNull(fields, 'export_summary');
   const workerMap = readMapOrNull(fields, 'worker_status');
+  const workerStatusObj =
+    workerMap != null ? parseWorkerStatus(workerMap) : null;
   return {
     run: parseRunMetadata(runMap),
     pilotUpscale:
       pilotUpscaleMap != null ? parsePilotUpscale(pilotUpscaleMap) : null,
     pilotGenerate:
       pilotGenerateMap != null ? parsePilotGenerate(pilotGenerateMap) : null,
+    upscaleBatchJobs:
+      upscaleJobsMap != null ? parseBatchStepInfo(upscaleJobsMap) : null,
+    generateBatchJobs:
+      generateJobsMap != null ? parseBatchStepInfo(generateJobsMap) : null,
     exportSummary: exportMap != null ? parseExportSummary(exportMap) : null,
-    workerStatus: workerMap != null ? readString(workerMap, 'status') : '',
-    workerError: workerMap != null ? readString(workerMap, 'error') : '',
+    workerStatusObj,
+    batchWorkers: parseBatchWorkers(fields),
+    workerStatus: workerStatusObj?.status ?? '',
+    workerError: workerStatusObj?.error ?? '',
   };
 }
 
@@ -750,16 +1105,251 @@ function clearProbeTimer(): void {
   }
 }
 
-function setStep(stepNum: number): void {
+function clearPilotTimer(): void {
+  if (wizardState.pilotTimerId != null) {
+    window.clearTimeout(wizardState.pilotTimerId);
+    wizardState.pilotTimerId = null;
+  }
+}
+
+function clearBatchStageTimer(step?: PilotStep): void {
+  if (step != null) {
+    const timerId = wizardState.batchStageTimers.get(step);
+    if (timerId != null) {
+      window.clearTimeout(timerId);
+      wizardState.batchStageTimers.delete(step);
+    }
+    return;
+  }
+  for (const timerId of wizardState.batchStageTimers.values()) {
+    window.clearTimeout(timerId);
+  }
+  wizardState.batchStageTimers.clear();
+}
+
+function clearExportTimer(): void {
+  if (wizardState.exportTimerId != null) {
+    window.clearTimeout(wizardState.exportTimerId);
+    wizardState.exportTimerId = null;
+  }
+}
+
+function clearAutoRefreshTimer(): void {
+  if (wizardState.autoRefreshTimerId != null) {
+    window.clearTimeout(wizardState.autoRefreshTimerId);
+    wizardState.autoRefreshTimerId = null;
+  }
+}
+
+function stopElapsedTickerIfIdle(): void {
+  if (
+    wizardState.elapsedAnchors.size === 0 &&
+    wizardState.elapsedTickerId != null
+  ) {
+    window.clearInterval(wizardState.elapsedTickerId);
+    wizardState.elapsedTickerId = null;
+  }
+}
+
+function stopElapsedAnchor(cardId: string): void {
+  wizardState.elapsedAnchors.delete(cardId);
+  stopElapsedTickerIfIdle();
+}
+
+function registerElapsedAnchor(cardId: string, startedAtMs: number): void {
+  wizardState.elapsedAnchors.set(cardId, startedAtMs);
+  if (wizardState.elapsedTickerId == null) {
+    wizardState.elapsedTickerId = window.setInterval(() => {
+      updateAllElapsedLabels();
+    }, ELAPSED_TICK_MS);
+  }
+}
+
+function updateAllElapsedLabels(): void {
+  const nowMs = Date.now();
+  for (const [cardId, startMs] of wizardState.elapsedAnchors.entries()) {
+    const el = document.querySelector(`[data-elapsed-card="${cardId}"]`);
+    if (el) {
+      const elapsedSec = Math.max(0, Math.floor((nowMs - startMs) / 1000));
+      el.textContent = formatDuration(elapsedSec);
+    }
+  }
+}
+
+function clearAllTimers(): void {
+  clearProbeTimer();
+  clearPilotTimer();
+  clearBatchStageTimer();
+  clearExportTimer();
+  clearAutoRefreshTimer();
+  wizardState.pilotInFlight = false;
+  wizardState.exportInFlight = false;
+  wizardState.elapsedAnchors.clear();
+  stopElapsedTickerIfIdle();
+}
+
+function formatDuration(seconds: number): string {
+  const safe = Number.isFinite(seconds) ? Math.max(0, Math.floor(seconds)) : 0;
+  const hrs = Math.floor(safe / 3600);
+  const mins = Math.floor((safe % 3600) / 60);
+  const secs = safe % 60;
+  const pad2 = (n: number): string => String(n).padStart(2, '0');
+  if (hrs > 0) {
+    return `${hrs}:${pad2(mins)}:${pad2(secs)}`;
+  }
+  return `${pad2(mins)}:${pad2(secs)}`;
+}
+
+function formatClockTime(date: Date): string {
+  const pad2 = (n: number): string => String(n).padStart(2, '0');
+  return `${pad2(date.getHours())}:${pad2(date.getMinutes())}:${pad2(
+    date.getSeconds(),
+  )}`;
+}
+
+function parseTimestampMs(iso: string): number | null {
+  if (!iso) return null;
+  const parsed = Date.parse(iso);
+  return Number.isFinite(parsed) ? parsed : null;
+}
+
+function phaseToLabel(phase: string): string {
+  switch (phase) {
+    case 'starting':
+      return 'Starting';
+    case 'probing':
+      return 'Probing';
+    case 'pilot_upscale':
+      return 'Upscaling Pilot';
+    case 'pilot_generate':
+      return 'Generating Pilot';
+    case 'staging_sources':
+      return 'Staging Sources';
+    case 'building_jsonl':
+      return 'Building JSONL';
+    case 'submitting_batch':
+      return 'Submitting Batch';
+    case 'lanczos_upscaling':
+      return 'Lanczos Upscaling';
+    case 'polling_batch':
+      return 'Checking Vertex AI';
+    case 'unpacking_outputs':
+      return 'Unpacking Outputs';
+    case 'building_zips':
+      return 'Building ZIPs';
+    case 'completed':
+      return 'Completed';
+    case 'failed':
+      return 'Failed';
+    default:
+      return 'Working';
+  }
+}
+
+function batchStageToMeta(stage: string): {label: string; pillClass: string} {
+  switch (stage) {
+    case 'queued':
+      return {label: 'Queued', pillClass: 'pill pill-warn'};
+    case 'running':
+      return {label: 'Running', pillClass: 'pill pill-info'};
+    case 'succeeded':
+      return {label: 'Succeeded', pillClass: 'pill pill-ok'};
+    case 'partial':
+      return {label: 'Partial', pillClass: 'pill pill-warn'};
+    case 'failed':
+      return {label: 'Failed', pillClass: 'pill pill-error'};
+    default:
+      return {label: 'Not Submitted', pillClass: 'pill pill-neutral'};
+  }
+}
+
+function computeBatchStepperStates(
+  step: BatchStepInfo | null,
+): readonly StepperNodeState[] {
+  if (step == null || step.stage === 'not_submitted') {
+    return ['pending', 'pending', 'pending', 'pending'];
+  }
+  switch (step.stage) {
+    case 'queued':
+      return ['done', 'active', 'pending', 'pending'];
+    case 'running':
+      return ['done', 'done', 'active', 'pending'];
+    case 'succeeded':
+    case 'partial':
+      return ['done', 'done', 'done', 'done'];
+    case 'failed': {
+      const everStarted = step.jobs.some((job) => Boolean(job.startTime));
+      return everStarted
+        ? ['done', 'done', 'failed', 'pending']
+        : ['done', 'failed', 'pending', 'pending'];
+    }
+    default:
+      return ['pending', 'pending', 'pending', 'pending'];
+  }
+}
+
+function parseUrlRunAndStep(search: string): {
+  readonly runId: string;
+  readonly step: number | null;
+} {
+  const params = new URLSearchParams(search);
+  const runId = (params.get('run') ?? '').trim();
+  const rawStep = params.get('step') ?? '';
+  const parsedStep = parsePositiveInt(rawStep, 0);
+  const step = parsedStep >= 1 && parsedStep <= 4 ? parsedStep : null;
+  return {runId, step};
+}
+
+function buildUpdatedUrlSearch(
+  currentSearch: string,
+  runId: string,
+  step: number,
+): string {
+  const params = new URLSearchParams(currentSearch);
+  if (runId.trim()) {
+    params.set('run', runId.trim());
+  } else {
+    params.delete('run');
+  }
+  if (step >= 1 && step <= 4) {
+    params.set('step', String(step));
+  }
+  const serialized = params.toString();
+  return serialized ? `?${serialized}` : '';
+}
+
+function syncUrlState(): void {
+  if (
+    typeof window === 'undefined' ||
+    typeof window.history?.replaceState !== 'function'
+  ) {
+    return;
+  }
+  const search = buildUpdatedUrlSearch(
+    window.location.search,
+    wizardState.activeRunId,
+    wizardState.activeStep,
+  );
+  const nextUrl = `${window.location.pathname}${search}${window.location.hash}`;
+  window.history.replaceState(null, '', nextUrl);
+}
+
+function setStep(stepNum: number, refreshStep4 = true): void {
+  const clampedStep = stepNum >= 1 && stepNum <= 4 ? stepNum : 1;
+  wizardState.activeStep = clampedStep;
   for (const button of document.querySelectorAll('.step-tab')) {
     const tabStep = parsePositiveInt(button.getAttribute('data-step') ?? '', 0);
-    button.classList.toggle('active', tabStep === stepNum);
+    button.classList.toggle('active', tabStep === clampedStep);
   }
   for (let stepIdx = 1; stepIdx <= 4; stepIdx++) {
     const panel = document.getElementById(`panel-step-${stepIdx}`);
     if (!panel) continue;
-    panel.classList.toggle('hidden', stepIdx !== stepNum);
-    panel.classList.toggle('active', stepIdx === stepNum);
+    panel.classList.toggle('hidden', stepIdx !== clampedStep);
+    panel.classList.toggle('active', stepIdx === clampedStep);
+  }
+  syncUrlState();
+  if (clampedStep === 4 && refreshStep4 && wizardState.activeRunId) {
+    void handleRefreshStatus(true);
   }
 }
 
@@ -905,6 +1495,27 @@ async function loadConfigAndSchema(): Promise<void> {
   }
 
   renderRunSelector(runs);
+
+  if (!wizardState.initialUrlHydrated) {
+    wizardState.initialUrlHydrated = true;
+    const urlState =
+      typeof window !== 'undefined'
+        ? parseUrlRunAndStep(window.location.search)
+        : {runId: '', step: null};
+    const matchedRun = urlState.runId
+      ? runs.some((item) => item.runId === urlState.runId)
+      : false;
+    if (matchedRun) {
+      const select = getSelectElement('run-select');
+      if (select) {
+        select.value = urlState.runId;
+      }
+      await loadRun(urlState.runId);
+    }
+    if (urlState.step != null) {
+      setStep(urlState.step, !matchedRun || urlState.step !== 4);
+    }
+  }
 }
 
 function renderRunSelector(runs: readonly RunListItem[]): void {
@@ -1292,6 +1903,191 @@ function renderPilotGenerate(pilot: PilotGenerateResult | null): void {
   }
 }
 
+function renderProgressCard(
+  containerId: string,
+  opts: ProgressCardRenderOptions,
+): void {
+  const container = document.getElementById(containerId);
+  if (!container) return;
+  container.classList.remove('hidden', 'state-ok', 'state-error');
+  if (opts.status === 'completed') {
+    container.classList.add('state-ok');
+  } else if (opts.status === 'failed') {
+    container.classList.add('state-error');
+  }
+  container.replaceChildren();
+
+  const isActive = opts.status === 'queued' || opts.status === 'running';
+  const head = createEl('div', {className: 'progress-head'});
+  const titleGroup = createEl('div', {className: 'progress-title-group'});
+
+  const dotClass = isActive
+    ? 'status-dot active'
+    : opts.status === 'completed'
+      ? 'status-dot ok'
+      : 'status-dot error';
+  titleGroup.appendChild(
+    createEl('span', {className: dotClass, 'aria-hidden': 'true'}),
+  );
+  titleGroup.appendChild(
+    createEl('span', {className: 'progress-title'}, opts.title),
+  );
+
+  const phasePillClass = isActive
+    ? 'pill pill-info'
+    : opts.status === 'completed'
+      ? 'pill pill-ok'
+      : 'pill pill-error';
+  titleGroup.appendChild(
+    createEl('span', {className: phasePillClass}, phaseToLabel(opts.phase)),
+  );
+  head.appendChild(titleGroup);
+
+  const rightMeta = createEl('div', {className: 'progress-meta-right'});
+  if (opts.total > 0) {
+    const pctText =
+      opts.percent != null
+        ? ` · ${opts.percent}%`
+        : opts.status === 'completed'
+          ? ' · 100%'
+          : '';
+    rightMeta.appendChild(
+      createEl('span', {}, `${opts.current} / ${opts.total}${pctText}`),
+    );
+  } else if (opts.percent != null) {
+    rightMeta.appendChild(createEl('span', {}, `${opts.percent}%`));
+  }
+
+  if (opts.startedAtMs != null) {
+    const elapsedSec = Math.max(
+      0,
+      Math.floor((Date.now() - opts.startedAtMs) / 1000),
+    );
+    rightMeta.appendChild(
+      createEl(
+        'span',
+        {'data-elapsed-card': containerId},
+        formatDuration(elapsedSec),
+      ),
+    );
+    if (isActive) {
+      registerElapsedAnchor(containerId, opts.startedAtMs);
+    } else {
+      stopElapsedAnchor(containerId);
+    }
+  } else {
+    stopElapsedAnchor(containerId);
+  }
+
+  head.appendChild(rightMeta);
+  container.appendChild(head);
+
+  const track = createEl('div', {
+    className: 'progress-track',
+    role: 'progressbar',
+    'aria-valuemin': '0',
+    'aria-valuemax': '100',
+  });
+  const fill = createEl('div', {className: 'progress-fill'});
+  if (opts.status === 'completed') {
+    fill.classList.add('done');
+    fill.style.width = '100%';
+    track.setAttribute('aria-valuenow', '100');
+  } else if (opts.status === 'failed') {
+    fill.classList.add('error');
+    const clamped =
+      opts.percent != null ? Math.max(5, Math.min(100, opts.percent)) : 100;
+    fill.style.width = `${clamped}%`;
+    track.setAttribute('aria-valuenow', String(clamped));
+  } else if (opts.percent != null && opts.total > 0) {
+    const clamped = Math.max(2, Math.min(100, opts.percent));
+    fill.style.width = `${clamped}%`;
+    track.setAttribute('aria-valuenow', String(clamped));
+  } else {
+    fill.classList.add('indeterminate');
+  }
+  track.appendChild(fill);
+  container.appendChild(track);
+
+  const foot = createEl('div', {className: 'progress-foot'});
+  foot.appendChild(
+    createEl(
+      'div',
+      {className: 'progress-message'},
+      opts.message || 'Processing...',
+    ),
+  );
+  if (opts.currentItem != null && opts.currentItem.skuId) {
+    const itemParts = [`SKU ${opts.currentItem.skuId}`];
+    if (opts.currentItem.assetLabel) {
+      itemParts.push(opts.currentItem.assetLabel);
+    }
+    foot.appendChild(
+      createEl('span', {className: 'pill pill-neutral'}, itemParts.join(' · ')),
+    );
+  }
+  container.appendChild(foot);
+
+  if (opts.subNote) {
+    container.appendChild(
+      createEl('div', {className: 'progress-sub-note'}, opts.subNote),
+    );
+  }
+
+  const validLinks: HTMLAnchorElement[] = [];
+  for (const linkSpec of opts.links ?? []) {
+    const anchor = createConsoleLink(
+      linkSpec.url,
+      linkSpec.label,
+      linkSpec.className ?? 'btn btn-secondary btn-sm',
+    );
+    if (anchor) {
+      validLinks.push(anchor);
+    }
+  }
+
+  if (validLinks.length > 0 || opts.action != null) {
+    const actionsRow = createEl('div', {className: 'progress-actions'});
+    for (const anchor of validLinks) {
+      actionsRow.appendChild(anchor);
+    }
+    if (opts.action != null) {
+      const actionBtn = createEl(
+        'button',
+        {type: 'button', className: opts.action.className},
+        opts.action.label,
+      );
+      actionBtn.addEventListener('click', opts.action.onClick);
+      actionsRow.appendChild(actionBtn);
+    }
+    container.appendChild(actionsRow);
+  }
+}
+
+function hideProgressCard(containerId: string): void {
+  stopElapsedAnchor(containerId);
+  const el = document.getElementById(containerId);
+  if (!el) return;
+  el.classList.add('hidden');
+  el.classList.remove('state-ok', 'state-error');
+  el.replaceChildren();
+}
+
+function normalizeWorkerStatusState(
+  status: string,
+): 'queued' | 'running' | 'completed' | 'failed' {
+  switch (status) {
+    case 'queued':
+      return 'queued';
+    case 'completed':
+      return 'completed';
+    case 'failed':
+      return 'failed';
+    default:
+      return 'running';
+  }
+}
+
 function batchCodeToPillClass(code: string): string {
   switch (code) {
     case 'ready':
@@ -1305,7 +2101,253 @@ function batchCodeToPillClass(code: string): string {
   }
 }
 
-function renderExportSummary(summary: ExportSummary | null): void {
+function updateAutoRefreshStatus(
+  mode: 'active' | 'idle' | 'ok' | 'paused',
+  text: string,
+): void {
+  const statusEl = document.getElementById('auto-refresh-status');
+  if (!statusEl) return;
+  statusEl.replaceChildren();
+  const dotClass =
+    mode === 'active'
+      ? 'status-dot active'
+      : mode === 'ok'
+        ? 'status-dot ok'
+        : 'status-dot idle';
+  statusEl.appendChild(
+    createEl('span', {className: dotClass, 'aria-hidden': 'true'}),
+  );
+  statusEl.appendChild(createEl('span', {}, text));
+}
+
+function renderBatchSteppers(summary: ExportSummary): void {
+  const container = document.getElementById('batch-steppers-container');
+  if (!container) return;
+  container.replaceChildren();
+
+  const stepConfigs = [
+    {title: 'Step 2B: Main Upscaling', info: summary.upscaleBatch},
+    {title: 'Step 3B: Additional & Lifestyle', info: summary.generateBatch},
+  ];
+
+  for (const cfg of stepConfigs) {
+    const step = cfg.info;
+    const stage = step?.stage ?? 'not_submitted';
+    const meta = batchStageToMeta(stage);
+    const cardStateClass =
+      stage === 'queued' || stage === 'running'
+        ? 'stage-active'
+        : stage === 'succeeded'
+          ? 'stage-ok'
+          : stage === 'failed'
+            ? 'stage-error'
+            : '';
+
+    const card = createEl('div', {
+      className: `batch-stage-card ${cardStateClass}`.trim(),
+    });
+
+    const head = createEl('div', {className: 'batch-stage-head'});
+    head.appendChild(
+      createEl('div', {className: 'batch-stage-title'}, cfg.title),
+    );
+
+    const badges = createEl('div', {className: 'batch-stage-badges'});
+    if (step != null && (step.elapsedSec > 0 || step.isActive)) {
+      badges.appendChild(
+        createEl(
+          'span',
+          {className: 'batch-elapsed'},
+          `Elapsed ${formatDuration(step.elapsedSec)}`,
+        ),
+      );
+    }
+    badges.appendChild(
+      createEl('span', {className: meta.pillClass}, meta.label),
+    );
+    head.appendChild(badges);
+    card.appendChild(head);
+
+    const stepperStates = computeBatchStepperStates(step);
+    const stepperEl = createEl('div', {className: 'mini-stepper'});
+    for (let idx = 0; idx < BATCH_STEPPER_LABELS.length; idx++) {
+      const nodeState = stepperStates[idx] ?? 'pending';
+      const stepLabel = BATCH_STEPPER_LABELS[idx] ?? '';
+      const node = createEl('div', {className: `mini-step ${nodeState}`});
+      const glyph =
+        nodeState === 'done'
+          ? '✓'
+          : nodeState === 'failed'
+            ? '!'
+            : String(idx + 1);
+      node.appendChild(createEl('div', {className: 'mini-step-circle'}, glyph));
+      node.appendChild(
+        createEl('div', {className: 'mini-step-label'}, stepLabel),
+      );
+      stepperEl.appendChild(node);
+    }
+    card.appendChild(stepperEl);
+
+    if (step != null && stage !== 'not_submitted') {
+      const track = createEl('div', {className: 'progress-track'});
+      const fill = createEl('div', {className: 'progress-fill'});
+      let barNote = '';
+
+      if (stage === 'succeeded') {
+        fill.classList.add('done');
+        fill.style.width = '100%';
+        barNote =
+          step.totalRequests > 0
+            ? `${step.totalRequests} / ${step.totalRequests} requests completed.`
+            : 'All batch requests completed.';
+      } else if (stage === 'partial') {
+        fill.classList.add('warn');
+        const pct =
+          step.totalRequests > 0
+            ? Math.min(
+                100,
+                Math.round((step.succeededRequests / step.totalRequests) * 100),
+              )
+            : 100;
+        fill.style.width = `${Math.max(8, pct)}%`;
+        barNote =
+          `${step.succeededRequests} succeeded, ${step.failedRequests} failed` +
+          ` of ${step.totalRequests} total requests.`;
+      } else if (stage === 'failed') {
+        fill.classList.add('error');
+        fill.style.width = '100%';
+        barNote =
+          step.failedRequests > 0
+            ? `${step.failedRequests} failed of ${step.totalRequests} requests.`
+            : 'Batch job failed before completion.';
+      } else if (step.completedRequests > 0 && step.totalRequests > 0) {
+        const pct = Math.max(
+          4,
+          Math.min(
+            100,
+            Math.round((step.completedRequests / step.totalRequests) * 100),
+          ),
+        );
+        fill.style.width = `${pct}%`;
+        barNote =
+          `${step.completedRequests} / ${step.totalRequests} requests ` +
+          `(${step.succeededRequests} ok, ${step.failedRequests} failed).`;
+      } else {
+        fill.classList.add('indeterminate');
+        barNote = 'Vertex AI reports chunked counts near completion.';
+      }
+
+      track.appendChild(fill);
+      card.appendChild(track);
+      card.appendChild(
+        createEl('div', {className: 'progress-sub-note'}, barNote),
+      );
+    }
+
+    const description =
+      step?.stageDescription ||
+      'No Vertex AI Batch job submitted yet (Pilot or local Lanczos only).';
+    card.appendChild(createEl('div', {className: 'muted'}, description));
+
+    if (step != null && step.jobs.length > 0) {
+      const shardBox = createEl('div', {className: 'batch-shard-summary'});
+      for (const job of step.jobs) {
+        const row = createEl('div', {className: 'batch-shard-row'});
+        const completed = job.successfulCount + job.failedCount;
+        const countPart =
+          completed > 0
+            ? `${completed}/${job.requestCount} done`
+            : `${job.requestCount} reqs`;
+        row.appendChild(
+          createEl(
+            'span',
+            {},
+            `Shard ${job.shard}: ${job.state} · ${countPart}`,
+          ),
+        );
+        const consoleLink = createConsoleLink(
+          job.consoleUrl,
+          'View in Cloud Console ↗',
+        );
+        if (consoleLink) {
+          row.appendChild(consoleLink);
+        }
+        shardBox.appendChild(row);
+      }
+      card.appendChild(shardBox);
+    }
+
+    container.appendChild(card);
+  }
+}
+
+function scheduleAutoRefresh(runId: string): void {
+  clearAutoRefreshTimer();
+  if (!runId || wizardState.activeRunId !== runId) return;
+  if (wizardState.autoRefreshUserDisabled) return;
+  wizardState.autoRefreshTimerId = window.setTimeout(() => {
+    void handleRefreshStatus(true);
+  }, STEP4_AUTO_REFRESH_MS);
+}
+
+function syncAutoRefreshFromSummary(
+  summary: ExportSummary,
+  workerStatus: WorkerStatus | null = null,
+  batchWorkers: BatchWorkersState | null = null,
+): void {
+  const toggle = getInputElement('auto-refresh-toggle');
+  const hasActiveBatch =
+    summary.anyRunning ||
+    Boolean(summary.upscaleBatch?.isActive) ||
+    Boolean(summary.generateBatch?.isActive);
+  const isBatchWorkerActive = (ws: WorkerStatus | null): boolean =>
+    ws != null &&
+    !ws.isStale &&
+    (ws.status === 'queued' || ws.status === 'running');
+  const hasActiveWorker =
+    isBatchWorkerActive(workerStatus) ||
+    isBatchWorkerActive(batchWorkers?.upscale ?? null) ||
+    isBatchWorkerActive(batchWorkers?.generate ?? null);
+  const shouldPoll = hasActiveBatch || hasActiveWorker;
+  const nowLabel = formatClockTime(new Date());
+
+  if (!shouldPoll) {
+    clearAutoRefreshTimer();
+    const anySubmitted =
+      (summary.upscaleBatch?.stage ?? 'not_submitted') !== 'not_submitted' ||
+      (summary.generateBatch?.stage ?? 'not_submitted') !== 'not_submitted';
+    updateAutoRefreshStatus(
+      anySubmitted ? 'ok' : 'idle',
+      anySubmitted
+        ? `All batch jobs finished · Updated ${nowLabel}`
+        : `No active batch jobs · Updated ${nowLabel}`,
+    );
+    return;
+  }
+
+  if (wizardState.autoRefreshUserDisabled) {
+    clearAutoRefreshTimer();
+    if (toggle) toggle.checked = false;
+    updateAutoRefreshStatus(
+      'paused',
+      `Auto-refresh paused · Last updated ${nowLabel}`,
+    );
+    return;
+  }
+
+  if (toggle) toggle.checked = true;
+  updateAutoRefreshStatus(
+    'active',
+    `Auto-refreshing every 12s · Updated ${nowLabel}`,
+  );
+  scheduleAutoRefresh(wizardState.activeRunId);
+}
+
+function renderExportSummary(
+  summary: ExportSummary | null,
+  workerStatus: WorkerStatus | null = null,
+  batchWorkers: BatchWorkersState | null = null,
+): void {
   if (summary == null) return;
   const grid = document.getElementById('export-kpi-grid');
   if (grid) {
@@ -1347,6 +2389,9 @@ function renderExportSummary(summary: ExportSummary | null): void {
     }
   }
 
+  renderBatchSteppers(summary);
+  syncAutoRefreshFromSummary(summary, workerStatus, batchWorkers);
+
   const tbody = document.getElementById('batch-jobs-table-body');
   if (tbody) {
     tbody.replaceChildren();
@@ -1357,25 +2402,42 @@ function renderExportSummary(summary: ExportSummary | null): void {
     for (const stepRow of stepRows) {
       const tr = createEl('tr');
       tr.appendChild(createEl('td', {}, stepRow.name));
-      const code = stepRow.info?.code ?? 'not_submitted';
+      const stage = stepRow.info?.stage ?? 'not_submitted';
+      const meta = batchStageToMeta(stage);
       const stateCell = createEl('td');
       stateCell.appendChild(
-        createEl('span', {className: batchCodeToPillClass(code)}, code),
+        createEl('span', {className: meta.pillClass}, meta.label),
       );
       tr.appendChild(stateCell);
 
       const jobList = stepRow.info?.jobs ?? [];
-      const details =
-        jobList.length > 0
-          ? jobList
-              .map(
-                (job) =>
-                  `Shard ${job.shard}: ${job.state} (` +
-                  `${job.requestCount} reqs)`,
-              )
-              .join(' · ')
-          : 'No Vertex AI Batch job submitted (Pilot / Lanczos only).';
-      tr.appendChild(createEl('td', {}, details));
+      const detailsCell = createEl('td');
+      if (jobList.length === 0) {
+        detailsCell.textContent =
+          'No Vertex AI Batch job submitted (Pilot / Lanczos only).';
+      } else {
+        const listWrap = createEl('div', {className: 'table-shard-list'});
+        for (const job of jobList) {
+          const itemEl = createEl('div', {className: 'table-shard-item'});
+          itemEl.appendChild(
+            createEl(
+              'span',
+              {},
+              `Shard ${job.shard}: ${job.state} (${job.requestCount} reqs)`,
+            ),
+          );
+          const link = createConsoleLink(
+            job.consoleUrl,
+            'View in Cloud Console ↗',
+          );
+          if (link) {
+            itemEl.appendChild(link);
+          }
+          listWrap.appendChild(itemEl);
+        }
+        detailsCell.appendChild(listWrap);
+      }
+      tr.appendChild(detailsCell);
       tbody.appendChild(tr);
     }
   }
@@ -1422,6 +2484,11 @@ function resetRunPanels(): void {
     document.getElementById(id)?.classList.add('hidden');
   }
   document.getElementById('export-kpi-grid')?.replaceChildren();
+  document.getElementById('batch-steppers-container')?.replaceChildren();
+  updateAutoRefreshStatus(
+    'idle',
+    'Click "Refresh Status" to poll Vertex AI Batch jobs.',
+  );
   const jobsBody = document.getElementById('batch-jobs-table-body');
   if (jobsBody) {
     const row = createEl('tr');
@@ -1438,6 +2505,7 @@ function resetRunPanels(): void {
 
 function scheduleProbePoll(runId: string, remainingAttempts: number): void {
   clearProbeTimer();
+  if (wizardState.activeRunId !== runId) return;
   if (remainingAttempts <= 0) {
     showToast(
       'Catalog probe is still running in the background; re-select the run ' +
@@ -1458,33 +2526,679 @@ async function pollProbeOnce(
   if (wizardState.activeRunId !== runId) return;
   let payload: Map<string, unknown>;
   try {
-    payload = await apiFetch(`/api/runs/${encodeURIComponent(runId)}`);
+    payload = await apiFetch(`/api/runs/${encodeURIComponent(runId)}/progress`);
   } catch (err) {
-    showToast(`Probe status check failed: ${readErrorMessage(err)}`, 'error');
+    if (err instanceof Error && wizardState.activeRunId === runId) {
+      scheduleProbePoll(runId, remainingAttempts);
+    }
     return;
   }
   if (wizardState.activeRunId !== runId) return;
-  const detail = parseRunDetail(payload);
-  if (detail == null) return;
-  if (detail.run.probed && detail.run.gaps != null) {
-    renderGaps(detail.run);
+  const progress = parseProgressResponse(payload);
+  const ws = progress.workerStatus;
+
+  if (
+    progress.probed ||
+    (ws != null && ws.step === 'probe' && ws.status === 'completed')
+  ) {
+    clearProbeTimer();
+    hideProgressCard('probe-progress-card');
+    await loadRun(runId);
     showToast(`Catalog probing finished (${runId}).`, 'success');
     return;
   }
-  if (detail.workerStatus === 'failed') {
+
+  if (ws != null && ws.step === 'probe' && ws.status === 'failed') {
+    clearProbeTimer();
+    renderProgressCard('probe-progress-card', {
+      title: 'Catalog Image Dimension Audit',
+      phase: 'failed',
+      status: 'failed',
+      message: ws.error || ws.message || 'Background probe failed.',
+      current: ws.current,
+      total: ws.total,
+      percent: ws.percent,
+      currentItem: ws.currentItem,
+      startedAtMs: parseTimestampMs(ws.startedAt),
+    });
     showToast(
-      `Background probe failed: ${detail.workerError || 'unknown'}`,
+      `Background probe failed: ${ws.error || 'unknown error'}`,
       'error',
     );
     return;
   }
+
+  renderProgressCard('probe-progress-card', {
+    title: 'Catalog Image Dimension Audit',
+    phase: ws?.phase || 'probing',
+    status: normalizeWorkerStatusState(ws?.status || 'running'),
+    message: ws?.message || 'Probing source image dimensions...',
+    current: ws?.current ?? 0,
+    total: ws?.total ?? 0,
+    percent: ws?.percent ?? null,
+    currentItem: ws?.currentItem ?? null,
+    startedAtMs: parseTimestampMs(ws?.startedAt ?? '') ?? Date.now(),
+  });
   scheduleProbePoll(runId, remainingAttempts);
 }
 
+function schedulePilotPoll(
+  runId: string,
+  step: PilotStep,
+  fallbackStartMs: number,
+): void {
+  clearPilotTimer();
+  if (wizardState.activeRunId !== runId) return;
+  wizardState.pilotTimerId = window.setTimeout(() => {
+    void pollPilotOnce(runId, step, fallbackStartMs);
+  }, PILOT_POLL_INTERVAL_MS);
+}
+
+async function pollPilotOnce(
+  runId: string,
+  step: PilotStep,
+  fallbackStartMs: number,
+): Promise<void> {
+  if (wizardState.activeRunId !== runId) return;
+  let payload: Map<string, unknown>;
+  try {
+    payload = await apiFetch(
+      `/api/runs/${encodeURIComponent(runId)}/progress?include_pilot=1`,
+    );
+  } catch (err) {
+    if (err instanceof Error && wizardState.pilotInFlight) {
+      schedulePilotPoll(runId, step, fallbackStartMs);
+    }
+    return;
+  }
+  if (wizardState.activeRunId !== runId) return;
+
+  const progress = parseProgressResponse(payload);
+  const expectedStep = step === 'upscale' ? 'pilot_upscale' : 'pilot_generate';
+  const cardTitle =
+    step === 'upscale'
+      ? 'Step 2A: Main Upscale Pilot'
+      : 'Step 3A: Studio & Lifestyle Pilot';
+
+  if (
+    step === 'upscale' &&
+    progress.pilotUpscale != null &&
+    progress.pilotUpscale.results.length > 0
+  ) {
+    renderPilotUpscale(progress.pilotUpscale);
+  } else if (
+    step === 'generate' &&
+    progress.pilotGenerate != null &&
+    progress.pilotGenerate.results.length > 0
+  ) {
+    renderPilotGenerate(progress.pilotGenerate);
+  }
+
+  const ws = progress.workerStatus;
+  if (ws != null && ws.step === expectedStep) {
+    const startMs = parseTimestampMs(ws.startedAt) ?? fallbackStartMs;
+    if (ws.status === 'completed' && !wizardState.pilotInFlight) {
+      clearPilotTimer();
+      renderProgressCard('pilot-progress-card', {
+        title: cardTitle,
+        phase: 'completed',
+        status: 'completed',
+        message: ws.message || 'Pilot finished.',
+        current: ws.current,
+        total: ws.total,
+        percent: 100,
+        currentItem: null,
+        startedAtMs: startMs,
+      });
+      return;
+    }
+    if (ws.status === 'failed' && !wizardState.pilotInFlight) {
+      clearPilotTimer();
+      renderProgressCard('pilot-progress-card', {
+        title: cardTitle,
+        phase: 'failed',
+        status: 'failed',
+        message: ws.error || ws.message || 'Pilot failed.',
+        current: ws.current,
+        total: ws.total,
+        percent: ws.percent,
+        currentItem: null,
+        startedAtMs: startMs,
+      });
+      return;
+    }
+    if (ws.status === 'queued' || ws.status === 'running') {
+      renderProgressCard('pilot-progress-card', {
+        title: cardTitle,
+        phase: ws.phase || expectedStep,
+        status: normalizeWorkerStatusState(ws.status),
+        message: ws.message || 'Generating pilot previews...',
+        current: ws.current,
+        total: ws.total,
+        percent: ws.percent,
+        currentItem: ws.currentItem,
+        startedAtMs: startMs,
+      });
+    }
+  }
+
+  if (
+    wizardState.pilotInFlight ||
+    (ws != null &&
+      ws.step === expectedStep &&
+      (ws.status === 'queued' || ws.status === 'running'))
+  ) {
+    schedulePilotPoll(runId, step, fallbackStartMs);
+  }
+}
+
+function buildWorkerConsoleLinks(
+  workerConsoleUrl: string,
+  batchConsoleUrls: readonly BatchConsoleUrlEntry[] = [],
+): readonly ProgressCardLink[] {
+  const links: ProgressCardLink[] = [];
+  if (batchConsoleUrls.length === 1) {
+    const only = batchConsoleUrls[0];
+    if (only && only.consoleUrl) {
+      links.push({
+        label: 'View Vertex AI Batch Job in Cloud Console ↗',
+        url: only.consoleUrl,
+      });
+    }
+  } else if (batchConsoleUrls.length > 1) {
+    for (const entry of batchConsoleUrls) {
+      if (entry.consoleUrl) {
+        links.push({
+          label: `View Vertex AI Batch Job (Shard ${entry.shard}) in Cloud Console ↗`,
+          url: entry.consoleUrl,
+        });
+      }
+    }
+  }
+  const safeWorkerUrl = sanitizeConsoleUrl(workerConsoleUrl);
+  if (safeWorkerUrl) {
+    links.push({
+      label: 'View Worker in Cloud Console ↗',
+      url: safeWorkerUrl,
+    });
+  }
+  return links;
+}
+
+function buildBatchConsoleUrlsFromStep(
+  stepInfo: BatchStepInfo | null,
+): readonly BatchConsoleUrlEntry[] {
+  if (stepInfo == null) return [];
+  const entries: BatchConsoleUrlEntry[] = [];
+  for (const job of stepInfo.jobs) {
+    if (job.consoleUrl) {
+      entries.push({
+        shard: job.shard,
+        jobName: job.jobName,
+        consoleUrl: job.consoleUrl,
+      });
+    }
+  }
+  return entries;
+}
+
+function mergeExportSummaryWithPersistedJobs(
+  exportSummary: ExportSummary | null,
+  upscaleBatchJobs: BatchStepInfo | null,
+  generateBatchJobs: BatchStepInfo | null,
+): ExportSummary | null {
+  if (
+    exportSummary == null &&
+    upscaleBatchJobs == null &&
+    generateBatchJobs == null
+  ) {
+    return null;
+  }
+  const resolvedUpscale =
+    exportSummary?.upscaleBatch != null &&
+    exportSummary.upscaleBatch.jobs.length > 0
+      ? exportSummary.upscaleBatch
+      : (upscaleBatchJobs ?? exportSummary?.upscaleBatch ?? null);
+  const resolvedGenerate =
+    exportSummary?.generateBatch != null &&
+    exportSummary.generateBatch.jobs.length > 0
+      ? exportSummary.generateBatch
+      : (generateBatchJobs ?? exportSummary?.generateBatch ?? null);
+  const anyRunning =
+    Boolean(exportSummary?.anyRunning) ||
+    Boolean(resolvedUpscale?.isActive) ||
+    Boolean(resolvedGenerate?.isActive);
+  return {
+    anyRunning,
+    mainUpscaledOk: exportSummary?.mainUpscaledOk ?? 0,
+    additionalOk: exportSummary?.additionalOk ?? 0,
+    lifestyleOk: exportSummary?.lifestyleOk ?? 0,
+    totalFailed: exportSummary?.totalFailed ?? 0,
+    totalCostUsd: exportSummary?.totalCostUsd ?? 0,
+    upscaleBatch: resolvedUpscale,
+    generateBatch: resolvedGenerate,
+    manifest: exportSummary?.manifest ?? null,
+    zipFiles: exportSummary?.zipFiles ?? [],
+    finalImagesGcsPrefix: exportSummary?.finalImagesGcsPrefix ?? '',
+  };
+}
+
+function scheduleBatchStagePoll(
+  runId: string,
+  step: PilotStep,
+  fallbackStartMs: number,
+  remainingAttempts: number,
+  fallbackConsoleUrl = '',
+): void {
+  clearBatchStageTimer(step);
+  if (wizardState.activeRunId !== runId || remainingAttempts <= 0) return;
+  const timerId = window.setTimeout(() => {
+    wizardState.batchStageTimers.delete(step);
+    void pollBatchStageOnce(
+      runId,
+      step,
+      fallbackStartMs,
+      remainingAttempts - 1,
+      fallbackConsoleUrl,
+    );
+  }, BATCH_STAGE_POLL_INTERVAL_MS);
+  wizardState.batchStageTimers.set(step, timerId);
+}
+
+async function pollBatchStageOnce(
+  runId: string,
+  step: PilotStep,
+  fallbackStartMs: number,
+  remainingAttempts: number,
+  fallbackConsoleUrl = '',
+): Promise<void> {
+  if (wizardState.activeRunId !== runId) return;
+  let payload: Map<string, unknown>;
+  try {
+    payload = await apiFetch(`/api/runs/${encodeURIComponent(runId)}/progress`);
+  } catch (err) {
+    if (err instanceof Error && wizardState.activeRunId === runId) {
+      scheduleBatchStagePoll(
+        runId,
+        step,
+        fallbackStartMs,
+        remainingAttempts,
+        fallbackConsoleUrl,
+      );
+    }
+    return;
+  }
+  if (wizardState.activeRunId !== runId) return;
+
+  const progress = parseProgressResponse(payload);
+  const expectedStep =
+    step === 'upscale' ? 'submit_upscale' : 'submit_generate';
+  const stepWorker =
+    step === 'upscale'
+      ? progress.batchWorkers.upscale
+      : progress.batchWorkers.generate;
+  const ws =
+    stepWorker ??
+    (progress.workerStatus?.step === expectedStep
+      ? progress.workerStatus
+      : null);
+  const stepJobs =
+    step === 'upscale' ? progress.upscaleBatchJobs : progress.generateBatchJobs;
+
+  const boxId =
+    step === 'upscale' ? 'upscale-batch-status-box' : 'gen-batch-status-box';
+  const cardTitle =
+    step === 'upscale'
+      ? 'Step 2B Batch Staging Worker'
+      : 'Step 3B Batch Staging Worker';
+
+  if (ws == null) {
+    if (stepJobs != null && stepJobs.jobs.length > 0) {
+      clearBatchStageTimer(step);
+      renderProgressCard(boxId, {
+        title: cardTitle,
+        phase: 'completed',
+        status: 'completed',
+        message: 'Submitted to Vertex AI Batch. Ready to monitor in Step 4.',
+        current: stepJobs.totalRequests,
+        total: stepJobs.totalRequests,
+        percent: 100,
+        currentItem: null,
+        startedAtMs: fallbackStartMs,
+        links: buildWorkerConsoleLinks(
+          fallbackConsoleUrl,
+          buildBatchConsoleUrlsFromStep(stepJobs),
+        ),
+        action: {
+          label: 'Monitor Progress in Step 4',
+          className: 'btn btn-primary btn-sm',
+          onClick: () => {
+            setStep(4);
+          },
+        },
+      });
+      return;
+    }
+    scheduleBatchStagePoll(
+      runId,
+      step,
+      fallbackStartMs,
+      remainingAttempts,
+      fallbackConsoleUrl,
+    );
+    return;
+  }
+
+  const startMs = parseTimestampMs(ws.startedAt) ?? fallbackStartMs;
+  const effectiveWorkerUrl = ws.consoleUrl || fallbackConsoleUrl;
+  const batchUrls =
+    ws.batchConsoleUrls.length > 0
+      ? ws.batchConsoleUrls
+      : buildBatchConsoleUrlsFromStep(stepJobs);
+
+  if (ws.status === 'completed') {
+    clearBatchStageTimer(step);
+    renderProgressCard(boxId, {
+      title: cardTitle,
+      phase: 'completed',
+      status: 'completed',
+      message:
+        ws.message || 'Batch submission complete. Ready to monitor in Step 4.',
+      current: ws.current,
+      total: ws.total,
+      percent: 100,
+      currentItem: null,
+      startedAtMs: startMs,
+      links: buildWorkerConsoleLinks(effectiveWorkerUrl, batchUrls),
+      action: {
+        label: 'Monitor Progress in Step 4',
+        className: 'btn btn-primary btn-sm',
+        onClick: () => {
+          setStep(4);
+        },
+      },
+    });
+    showToast(
+      step === 'upscale'
+        ? 'Step 2B Batch ready in Step 4.'
+        : 'Step 3B Batch ready in Step 4.',
+      'success',
+    );
+    return;
+  }
+
+  if (ws.isStale) {
+    clearBatchStageTimer(step);
+    const staleMin = Math.max(1, ws.staleMinutes);
+    renderProgressCard(boxId, {
+      title: cardTitle,
+      phase: 'failed',
+      status: 'failed',
+      message:
+        `Worker stopped responding (no updates for ${staleMin} min). ` +
+        'Re-submitting is safe.',
+      current: ws.current,
+      total: ws.total,
+      percent: ws.percent,
+      currentItem: null,
+      startedAtMs: startMs,
+      links: buildWorkerConsoleLinks(effectiveWorkerUrl),
+    });
+    return;
+  }
+
+  if (ws.status === 'failed') {
+    clearBatchStageTimer(step);
+    renderProgressCard(boxId, {
+      title: cardTitle,
+      phase: 'failed',
+      status: 'failed',
+      message: ws.error || ws.message || 'Batch submission failed.',
+      current: ws.current,
+      total: ws.total,
+      percent: ws.percent,
+      currentItem: null,
+      startedAtMs: startMs,
+      links: buildWorkerConsoleLinks(effectiveWorkerUrl),
+    });
+    showToast(
+      `Batch submission failed: ${ws.error || 'unknown error'}`,
+      'error',
+    );
+    return;
+  }
+
+  renderProgressCard(boxId, {
+    title: cardTitle,
+    phase: ws.phase || 'starting',
+    status: normalizeWorkerStatusState(ws.status),
+    message: ws.message || 'Staging source images and submitting batch...',
+    current: ws.current,
+    total: ws.total,
+    percent: ws.percent,
+    currentItem: ws.currentItem,
+    startedAtMs: startMs,
+    links: buildWorkerConsoleLinks(effectiveWorkerUrl),
+  });
+  scheduleBatchStagePoll(
+    runId,
+    step,
+    fallbackStartMs,
+    remainingAttempts,
+    effectiveWorkerUrl,
+  );
+}
+
+function hydrateStep3BatchBox(
+  runId: string,
+  step: PilotStep,
+  worker: WorkerStatus | null,
+  batchInfo: BatchStepInfo | null,
+): void {
+  const boxId =
+    step === 'upscale' ? 'upscale-batch-status-box' : 'gen-batch-status-box';
+  const cardTitle =
+    step === 'upscale'
+      ? 'Step 2B Batch Staging Worker'
+      : 'Step 3B Batch Staging Worker';
+  if (worker != null && worker.isStale) {
+    const staleMin = Math.max(1, worker.staleMinutes);
+    renderProgressCard(boxId, {
+      title: cardTitle,
+      phase: 'failed',
+      status: 'failed',
+      message:
+        `Worker stopped responding (no updates for ${staleMin} min). ` +
+        'Re-submitting is safe.',
+      current: worker.current,
+      total: worker.total,
+      percent: worker.percent,
+      currentItem: null,
+      startedAtMs: parseTimestampMs(worker.startedAt),
+      links: buildWorkerConsoleLinks(worker.consoleUrl),
+    });
+    return;
+  }
+
+  const isActive =
+    worker != null &&
+    (worker.status === 'queued' || worker.status === 'running');
+
+  if (isActive && worker != null) {
+    const startMs = parseTimestampMs(worker.startedAt) ?? Date.now();
+    renderProgressCard(boxId, {
+      title: cardTitle,
+      phase: worker.phase || 'starting',
+      status: normalizeWorkerStatusState(worker.status),
+      message:
+        worker.message || 'Staging source images and submitting batch...',
+      current: worker.current,
+      total: worker.total,
+      percent: worker.percent,
+      currentItem: worker.currentItem,
+      startedAtMs: startMs,
+      links: buildWorkerConsoleLinks(worker.consoleUrl),
+    });
+    scheduleBatchStagePoll(
+      runId,
+      step,
+      startMs,
+      BATCH_STAGE_MAX_ATTEMPTS,
+      worker.consoleUrl,
+    );
+    return;
+  }
+
+  if (worker != null && worker.status === 'failed') {
+    renderProgressCard(boxId, {
+      title: cardTitle,
+      phase: 'failed',
+      status: 'failed',
+      message: worker.error || worker.message || 'Batch submission failed.',
+      current: worker.current,
+      total: worker.total,
+      percent: worker.percent,
+      currentItem: null,
+      startedAtMs: parseTimestampMs(worker.startedAt),
+      links: buildWorkerConsoleLinks(worker.consoleUrl),
+    });
+    return;
+  }
+
+  const hasSubmittedJobs = batchInfo != null && batchInfo.jobs.length > 0;
+  if (hasSubmittedJobs || (worker != null && worker.status === 'completed')) {
+    const batchUrls =
+      worker != null && worker.batchConsoleUrls.length > 0
+        ? worker.batchConsoleUrls
+        : buildBatchConsoleUrlsFromStep(batchInfo);
+    const totalCount =
+      batchInfo != null && batchInfo.totalRequests > 0
+        ? batchInfo.totalRequests
+        : (worker?.total ?? 0);
+    renderProgressCard(boxId, {
+      title: cardTitle,
+      phase: 'completed',
+      status: 'completed',
+      message:
+        worker?.message ||
+        (hasSubmittedJobs
+          ? `Submitted ${batchInfo.jobs.length} Vertex AI Batch shard(s). Ready to monitor in Step 4.`
+          : 'Batch submission complete. Ready to monitor in Step 4.'),
+      current: totalCount,
+      total: totalCount,
+      percent: 100,
+      currentItem: null,
+      startedAtMs: parseTimestampMs(worker?.startedAt ?? ''),
+      links: buildWorkerConsoleLinks(worker?.consoleUrl ?? '', batchUrls),
+      action: {
+        label: 'Monitor Progress in Step 4',
+        className: 'btn btn-primary btn-sm',
+        onClick: () => {
+          setStep(4);
+        },
+      },
+    });
+  }
+}
+
+function scheduleExportPoll(
+  runId: string,
+  fallbackStartMs: number,
+  resumedFromRefresh = false,
+): void {
+  clearExportTimer();
+  if (wizardState.activeRunId !== runId) return;
+  if (!wizardState.exportInFlight && !resumedFromRefresh) return;
+  wizardState.exportTimerId = window.setTimeout(() => {
+    void pollExportOnce(runId, fallbackStartMs, resumedFromRefresh);
+  }, EXPORT_POLL_INTERVAL_MS);
+}
+
+async function pollExportOnce(
+  runId: string,
+  fallbackStartMs: number,
+  resumedFromRefresh = false,
+): Promise<void> {
+  if (wizardState.activeRunId !== runId) return;
+  if (!wizardState.exportInFlight && !resumedFromRefresh) return;
+  let payload: Map<string, unknown>;
+  try {
+    payload = await apiFetch(`/api/runs/${encodeURIComponent(runId)}/progress`);
+  } catch (err) {
+    if (
+      err instanceof Error &&
+      wizardState.activeRunId === runId &&
+      (wizardState.exportInFlight || resumedFromRefresh)
+    ) {
+      scheduleExportPoll(runId, fallbackStartMs, resumedFromRefresh);
+    }
+    return;
+  }
+  if (wizardState.activeRunId !== runId) return;
+  const progress = parseProgressResponse(payload);
+  const ws = progress.workerStatus;
+  if (ws != null && ws.step === 'export') {
+    const startMs = parseTimestampMs(ws.startedAt) ?? fallbackStartMs;
+    if (resumedFromRefresh && ws.status === 'completed') {
+      clearExportTimer();
+      renderProgressCard('export-progress-card', {
+        title: 'Unpacking Outputs & Building ZIPs',
+        phase: 'completed',
+        status: 'completed',
+        message: ws.message || 'Export complete — deliverables ready below.',
+        current: ws.current,
+        total: ws.total,
+        percent: 100,
+        currentItem: null,
+        startedAtMs: startMs,
+      });
+      await handleRefreshStatus(true);
+      return;
+    }
+    if (resumedFromRefresh && ws.status === 'failed') {
+      clearExportTimer();
+      renderProgressCard('export-progress-card', {
+        title: 'Unpacking Outputs & Building ZIPs',
+        phase: 'failed',
+        status: 'failed',
+        message: ws.error || ws.message || 'Export failed.',
+        current: ws.current,
+        total: ws.total,
+        percent: ws.percent,
+        currentItem: null,
+        startedAtMs: startMs,
+      });
+      return;
+    }
+    renderProgressCard('export-progress-card', {
+      title: 'Unpacking Outputs & Building ZIPs',
+      phase: ws.phase || 'polling_batch',
+      status: normalizeWorkerStatusState(ws.status),
+      message: ws.message || 'Checking Vertex AI Batch outputs...',
+      current: ws.current,
+      total: ws.total,
+      percent: ws.percent,
+      currentItem: ws.currentItem,
+      startedAtMs: startMs,
+    });
+  }
+  if (wizardState.exportInFlight || resumedFromRefresh) {
+    scheduleExportPoll(runId, fallbackStartMs, resumedFromRefresh);
+  }
+}
+
 async function loadRun(runId: string): Promise<void> {
-  clearProbeTimer();
+  clearAllTimers();
+  wizardState.autoRefreshUserDisabled = false;
+  const loadVersion = ++wizardState.runLoadVersion;
+  // Set activeRunId synchronously BEFORE awaiting network I/O so any stale
+  // in-flight polls from a previous run fail their activeRunId guards.
+  wizardState.activeRunId = runId;
+  syncUrlState();
+  const toggle = getInputElement('auto-refresh-toggle');
+  if (toggle) toggle.checked = true;
+
   if (!runId) {
-    wizardState.activeRunId = '';
     resetRunPanels();
     return;
   }
@@ -1492,12 +3206,21 @@ async function loadRun(runId: string): Promise<void> {
   try {
     payload = await apiFetch(`/api/runs/${encodeURIComponent(runId)}`);
   } catch (err) {
+    if (loadVersion === wizardState.runLoadVersion) {
+      wizardState.activeRunId = '';
+      syncUrlState();
+    }
     showToast(`Failed loading run: ${readErrorMessage(err)}`, 'error');
     return;
   }
+  if (loadVersion !== wizardState.runLoadVersion) return;
   const detail = parseRunDetail(payload);
-  if (detail == null) return;
-  wizardState.activeRunId = runId;
+  if (detail == null) {
+    wizardState.activeRunId = '';
+    syncUrlState();
+    return;
+  }
+  resetRunPanels();
 
   const runMeta = detail.run;
   setControlValue('pilot-upscale-model', runMeta.upscaleModel);
@@ -1512,8 +3235,114 @@ async function loadRun(runId: string): Promise<void> {
   renderGaps(runMeta);
   renderPilotUpscale(detail.pilotUpscale);
   renderPilotGenerate(detail.pilotGenerate);
-  if (detail.exportSummary != null) {
-    renderExportSummary(detail.exportSummary);
+
+  // Hydrate Step 3 batch cards independently from per-step persisted state.
+  hydrateStep3BatchBox(
+    runId,
+    'upscale',
+    detail.batchWorkers.upscale ??
+      (detail.workerStatusObj?.step === 'submit_upscale'
+        ? detail.workerStatusObj
+        : null),
+    detail.upscaleBatchJobs,
+  );
+  hydrateStep3BatchBox(
+    runId,
+    'generate',
+    detail.batchWorkers.generate ??
+      (detail.workerStatusObj?.step === 'submit_generate'
+        ? detail.workerStatusObj
+        : null),
+    detail.generateBatchJobs,
+  );
+
+  // Hydrate Step 4 immediately from exportSummary and/or persisted batch jobs.
+  const effectiveSummary = mergeExportSummaryWithPersistedJobs(
+    detail.exportSummary,
+    detail.upscaleBatchJobs,
+    detail.generateBatchJobs,
+  );
+  if (effectiveSummary != null) {
+    renderExportSummary(
+      effectiveSummary,
+      detail.workerStatusObj,
+      detail.batchWorkers,
+    );
+  }
+
+  // Trigger a silent live /status refresh whenever any batch job or batch
+  // worker is submitted and not yet terminal so Step 4 seamlessly recovers.
+  const isStepNonTerminal = (stepInfo: BatchStepInfo | null): boolean =>
+    stepInfo != null &&
+    (stepInfo.isActive ||
+      (stepInfo.jobs.length > 0 &&
+        stepInfo.stage !== 'succeeded' &&
+        stepInfo.stage !== 'failed' &&
+        stepInfo.stage !== 'partial'));
+  const isWorkerRunning = (w: WorkerStatus | null): boolean =>
+    w != null &&
+    !w.isStale &&
+    (w.status === 'queued' || w.status === 'running');
+  if (
+    isStepNonTerminal(effectiveSummary?.upscaleBatch ?? null) ||
+    isStepNonTerminal(effectiveSummary?.generateBatch ?? null) ||
+    isWorkerRunning(detail.batchWorkers.upscale) ||
+    isWorkerRunning(detail.batchWorkers.generate)
+  ) {
+    void handleRefreshStatus(true);
+  }
+
+  // Resume active probe, pilot, or export progress cards.
+  const ws = detail.workerStatusObj;
+  const isGlobalWorkerActive = isWorkerRunning(ws);
+  if (!runMeta.probed && (isGlobalWorkerActive || ws == null)) {
+    const startMs = parseTimestampMs(ws?.startedAt ?? '') ?? Date.now();
+    renderProgressCard('probe-progress-card', {
+      title: 'Catalog Image Dimension Audit',
+      phase: ws?.phase || 'probing',
+      status: normalizeWorkerStatusState(ws?.status || 'running'),
+      message: ws?.message || 'Probing source image dimensions...',
+      current: ws?.current ?? 0,
+      total: ws?.total ?? 0,
+      percent: ws?.percent ?? null,
+      currentItem: ws?.currentItem ?? null,
+      startedAtMs: startMs,
+    });
+    scheduleProbePoll(runId, PROBE_MAX_ATTEMPTS);
+  } else if (isGlobalWorkerActive && ws != null) {
+    const startMs = parseTimestampMs(ws.startedAt) ?? Date.now();
+    if (ws.step === 'pilot_upscale' || ws.step === 'pilot_generate') {
+      const pilotStep: PilotStep =
+        ws.step === 'pilot_upscale' ? 'upscale' : 'generate';
+      renderProgressCard('pilot-progress-card', {
+        title:
+          pilotStep === 'upscale'
+            ? 'Step 2A: Main Upscale Pilot'
+            : 'Step 3A: Studio & Lifestyle Pilot',
+        phase: ws.phase || ws.step,
+        status: normalizeWorkerStatusState(ws.status),
+        message: ws.message || 'Generating pilot previews...',
+        current: ws.current,
+        total: ws.total,
+        percent: ws.percent,
+        currentItem: ws.currentItem,
+        startedAtMs: startMs,
+      });
+      schedulePilotPoll(runId, pilotStep, startMs);
+    } else if (ws.step === 'export') {
+      renderProgressCard('export-progress-card', {
+        title: 'Unpacking Outputs & Building ZIPs',
+        phase: ws.phase || 'polling_batch',
+        status: normalizeWorkerStatusState(ws.status),
+        message: ws.message || 'Checking Vertex AI Batch outputs...',
+        current: ws.current,
+        total: ws.total,
+        percent: ws.percent,
+        currentItem: ws.currentItem,
+        startedAtMs: startMs,
+      });
+      scheduleExportPoll(runId, startMs, true);
+    }
   }
 }
 
@@ -1593,27 +3422,55 @@ async function handleCreateRun(): Promise<void> {
     button.disabled = true;
     button.textContent = 'Validating & Probing...';
   }
+  const startMs = Date.now();
+  renderProgressCard('probe-progress-card', {
+    title: 'Catalog Image Dimension Audit',
+    phase: 'probing',
+    status: 'running',
+    message: 'Validating catalog schema and probing source image dimensions...',
+    current: 0,
+    total: 0,
+    percent: null,
+    currentItem: null,
+    startedAtMs: startMs,
+  });
   try {
     const payload = await apiFetch('/api/runs', {
       method: 'POST',
       body: formData,
     });
     const runMap = readMapOrNull(payload, 'run');
-    if (runMap == null) return;
+    if (runMap == null) {
+      hideProgressCard('probe-progress-card');
+      return;
+    }
     const runMeta = parseRunMetadata(runMap);
     wizardState.activeRunId = runMeta.runId;
     await loadConfigAndSchema();
     await loadRun(runMeta.runId);
     if (runMeta.probed && runMeta.gaps != null) {
+      hideProgressCard('probe-progress-card');
       showToast(`Catalog audited (${runMeta.runId}).`, 'success');
     } else {
       showToast(
         `Run created (${runMeta.runId}); probing images in background...`,
         'info',
       );
+      renderProgressCard('probe-progress-card', {
+        title: 'Catalog Image Dimension Audit',
+        phase: 'probing',
+        status: 'running',
+        message: 'Probing source image dimensions in background worker...',
+        current: 0,
+        total: 0,
+        percent: null,
+        currentItem: null,
+        startedAtMs: startMs,
+      });
       scheduleProbePoll(runMeta.runId, PROBE_MAX_ATTEMPTS);
     }
   } catch (err) {
+    hideProgressCard('probe-progress-card');
     handleInputError(err);
   } finally {
     if (button) {
@@ -1669,7 +3526,8 @@ async function handlePreflightCheck(): Promise<void> {
 }
 
 async function triggerPilot(step: PilotStep): Promise<void> {
-  if (!wizardState.activeRunId) {
+  const runId = wizardState.activeRunId;
+  if (!runId) {
     showToast('Run Step 1 first to load a catalog.', 'error');
     return;
   }
@@ -1689,68 +3547,149 @@ async function triggerPilot(step: PilotStep): Promise<void> {
     getControlValue('pilot-count-input'),
     DEFAULT_PILOT_COUNT,
   );
+
+  const startMs = Date.now();
+  const cardTitle =
+    step === 'upscale'
+      ? 'Step 2A: Main Upscale Pilot'
+      : 'Step 3A: Studio & Lifestyle Pilot';
+  wizardState.pilotInFlight = true;
+  renderProgressCard('pilot-progress-card', {
+    title: cardTitle,
+    phase: step === 'upscale' ? 'pilot_upscale' : 'pilot_generate',
+    status: 'running',
+    message: `Starting ${step} pilot for up to ${count} SKU(s)...`,
+    current: 0,
+    total: 0,
+    percent: null,
+    currentItem: null,
+    startedAtMs: startMs,
+  });
+  schedulePilotPoll(runId, step, startMs);
+
   let payload: Map<string, unknown>;
   try {
-    payload = await apiFetch(
-      `/api/runs/${encodeURIComponent(wizardState.activeRunId)}/pilot`,
-      {
-        method: 'POST',
-        headers: {'Content-Type': 'application/json'},
-        body: JSON.stringify({
-          step,
-          model,
-          fit_mode: fitMode,
-          count,
-          async_job: false,
-        }),
-      },
-    );
+    payload = await apiFetch(`/api/runs/${encodeURIComponent(runId)}/pilot`, {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({
+        step,
+        model,
+        fit_mode: fitMode,
+        count,
+        async_job: false,
+      }),
+    });
   } catch (err) {
-    showToast(`Pilot failed: ${readErrorMessage(err)}`, 'error');
+    wizardState.pilotInFlight = false;
+    clearPilotTimer();
+    const errMsg = readErrorMessage(err);
+    if (wizardState.activeRunId === runId) {
+      renderProgressCard('pilot-progress-card', {
+        title: cardTitle,
+        phase: 'failed',
+        status: 'failed',
+        message: errMsg || 'Pilot failed.',
+        current: 0,
+        total: 0,
+        percent: null,
+        currentItem: null,
+        startedAtMs: startMs,
+      });
+    }
+    showToast(`Pilot failed: ${errMsg}`, 'error');
     return;
   } finally {
+    wizardState.pilotInFlight = false;
+    clearPilotTimer();
     if (button) {
       button.disabled = false;
       button.textContent = originalText;
     }
   }
 
+  if (wizardState.activeRunId !== runId) return;
   const resultMap = readMapOrNull(payload, 'result');
+  let completedMsg = `Pilot (${step}) completed.`;
+  let finalCount = 0;
   if (resultMap != null) {
     if (step === 'upscale') {
-      renderPilotUpscale(parsePilotUpscale(resultMap));
+      const parsed = parsePilotUpscale(resultMap);
+      renderPilotUpscale(parsed);
+      finalCount = parsed.count;
+      completedMsg =
+        `Completed ${parsed.okCount}/${parsed.count} main image upscale(s) ` +
+        `in ${parsed.wallSec}s ($${parsed.totalCostUsd.toFixed(4)} USD).`;
     } else {
-      renderPilotGenerate(parsePilotGenerate(resultMap));
+      const parsed = parsePilotGenerate(resultMap);
+      renderPilotGenerate(parsed);
+      finalCount = parsed.okAssets;
+      completedMsg =
+        `Generated ${parsed.okAssets} asset(s) across ${parsed.count} SKU(s) ` +
+        `in ${parsed.wallSec}s ($${parsed.totalCostUsd.toFixed(4)} USD).`;
     }
   }
+  renderProgressCard('pilot-progress-card', {
+    title: cardTitle,
+    phase: 'completed',
+    status: 'completed',
+    message: completedMsg,
+    current: finalCount,
+    total: finalCount,
+    percent: 100,
+    currentItem: null,
+    startedAtMs: startMs,
+  });
   showToast(`Pilot (${step}) completed.`, 'success');
 }
 
-async function handleRefreshStatus(): Promise<void> {
-  if (!wizardState.activeRunId) {
-    showToast('Select or create a run first.', 'error');
+async function handleRefreshStatus(silent = false): Promise<void> {
+  const runId = wizardState.activeRunId;
+  if (!runId) {
+    if (!silent) {
+      showToast('Select or create a run first.', 'error');
+    }
     return;
   }
   const button = getButtonElement('refresh-status-btn');
-  if (button) button.disabled = true;
+  if (button && !silent) button.disabled = true;
   try {
     const payload = await apiFetch(
-      `/api/runs/${encodeURIComponent(wizardState.activeRunId)}/status`,
+      `/api/runs/${encodeURIComponent(runId)}/status`,
     );
+    if (wizardState.activeRunId !== runId) return;
     const summaryMap = readMapOrNull(payload, 'summary');
+    const workerMap = readMapOrNull(payload, 'worker_status');
+    const workerStatus =
+      workerMap != null ? parseWorkerStatus(workerMap) : null;
+    const batchWorkers = parseBatchWorkers(payload);
     if (summaryMap != null) {
-      renderExportSummary(parseExportSummary(summaryMap));
+      renderExportSummary(
+        parseExportSummary(summaryMap),
+        workerStatus,
+        batchWorkers,
+      );
     }
-    showToast('Batch status refreshed.', 'success');
+    if (!silent) {
+      showToast('Batch status refreshed.', 'success');
+    }
   } catch (err) {
-    showToast(`Status refresh failed: ${readErrorMessage(err)}`, 'error');
+    if (!silent) {
+      showToast(`Status refresh failed: ${readErrorMessage(err)}`, 'error');
+    } else {
+      updateAutoRefreshStatus(
+        'paused',
+        `Refresh check failed: ${readErrorMessage(err)}`,
+      );
+    }
   } finally {
-    if (button) button.disabled = false;
+    if (button && !silent) button.disabled = false;
   }
 }
 
 async function handleTriggerExport(): Promise<void> {
-  if (!wizardState.activeRunId) {
+  const runId = wizardState.activeRunId;
+  if (!runId) {
     showToast('Select or create a run first.', 'error');
     return;
   }
@@ -1759,23 +3698,69 @@ async function handleTriggerExport(): Promise<void> {
     button.disabled = true;
     button.textContent = 'Building ZIPs...';
   }
+  const startMs = Date.now();
+  wizardState.exportInFlight = true;
+  renderProgressCard('export-progress-card', {
+    title: 'Unpacking Outputs & Building ZIPs',
+    phase: 'polling_batch',
+    status: 'running',
+    message: 'Checking Vertex AI Batch job status...',
+    current: 0,
+    total: 0,
+    percent: null,
+    currentItem: null,
+    startedAtMs: startMs,
+  });
+  scheduleExportPoll(runId, startMs);
+
   try {
     const payload = await apiFetch(
-      `/api/runs/${encodeURIComponent(wizardState.activeRunId)}/export`,
+      `/api/runs/${encodeURIComponent(runId)}/export`,
       {
         method: 'POST',
         headers: {'Content-Type': 'application/json'},
         body: JSON.stringify({build_zips: true, async_job: false}),
       },
     );
+    if (wizardState.activeRunId !== runId) return;
     const resultMap = readMapOrNull(payload, 'result');
     if (resultMap != null) {
-      renderExportSummary(parseExportSummary(resultMap));
+      const parsed = parseExportSummary(resultMap);
+      renderExportSummary(parsed);
+      renderProgressCard('export-progress-card', {
+        title: 'Unpacking Outputs & Building ZIPs',
+        phase: 'completed',
+        status: 'completed',
+        message:
+          `Export complete — ${parsed.zipFiles.length} ZIP archive(s) and ` +
+          'cost manifest CSV ready below.',
+        current: parsed.zipFiles.length,
+        total: parsed.zipFiles.length,
+        percent: 100,
+        currentItem: null,
+        startedAtMs: startMs,
+      });
     }
     showToast('Export complete — deliverables ready below.', 'success');
   } catch (err) {
-    showToast(`Export failed: ${readErrorMessage(err)}`, 'error');
+    const errMsg = readErrorMessage(err);
+    if (wizardState.activeRunId === runId) {
+      renderProgressCard('export-progress-card', {
+        title: 'Unpacking Outputs & Building ZIPs',
+        phase: 'failed',
+        status: 'failed',
+        message: errMsg || 'Export failed.',
+        current: 0,
+        total: 0,
+        percent: null,
+        currentItem: null,
+        startedAtMs: startMs,
+      });
+    }
+    showToast(`Export failed: ${errMsg}`, 'error');
   } finally {
+    wizardState.exportInFlight = false;
+    clearExportTimer();
     if (button) {
       button.disabled = false;
       button.textContent = 'Unpack & Build ZIPs';
@@ -1795,7 +3780,8 @@ async function executePendingConfirmation(): Promise<void> {
 }
 
 function promptUpscaleBatch(): void {
-  if (!wizardState.activeRunId) {
+  const runId = wizardState.activeRunId;
+  if (!runId) {
     showToast('Run Step 1 first.', 'error');
     return;
   }
@@ -1809,8 +3795,9 @@ function promptUpscaleBatch(): void {
       `retry_failed_only: ${retryOnly})? Already completed Pilot SKUs ` +
       'will be reused.',
     async () => {
+      const startMs = Date.now();
       const payload = await apiFetch(
-        `/api/runs/${encodeURIComponent(wizardState.activeRunId)}/batch`,
+        `/api/runs/${encodeURIComponent(runId)}/batch`,
         {
           method: 'POST',
           headers: {'Content-Type': 'application/json'},
@@ -1825,20 +3812,36 @@ function promptUpscaleBatch(): void {
           }),
         },
       );
-      const box = document.getElementById('upscale-batch-status-box');
-      if (box) {
-        box.classList.remove('hidden');
-        box.textContent =
-          `Dispatched (${readString(payload, 'mode')}): ` +
-          `status=${readString(payload, 'status')}`;
-      }
+      if (wizardState.activeRunId !== runId) return;
+      const mode = readString(payload, 'mode', 'worker');
+      const consoleUrl = sanitizeConsoleUrl(readString(payload, 'console_url'));
+      renderProgressCard('upscale-batch-status-box', {
+        title: 'Step 2B Batch Staging Worker',
+        phase: 'starting',
+        status: 'queued',
+        message: `Dispatched via ${mode}. Starting worker...`,
+        current: 0,
+        total: 0,
+        percent: null,
+        currentItem: null,
+        startedAtMs: startMs,
+        links: buildWorkerConsoleLinks(consoleUrl),
+      });
+      scheduleBatchStagePoll(
+        runId,
+        'upscale',
+        startMs,
+        BATCH_STAGE_MAX_ATTEMPTS,
+        consoleUrl,
+      );
       showToast('Step 2B Batch dispatched.', 'success');
     },
   );
 }
 
 function promptGenerateBatch(): void {
-  if (!wizardState.activeRunId) {
+  const runId = wizardState.activeRunId;
+  if (!runId) {
     showToast('Run Step 1 first.', 'error');
     return;
   }
@@ -1853,8 +3856,9 @@ function promptGenerateBatch(): void {
       `${generateLifestyle}, additional=${generateAdditional}, ` +
       `retry_failed_only=${retryOnly})?`,
     async () => {
+      const startMs = Date.now();
       const payload = await apiFetch(
-        `/api/runs/${encodeURIComponent(wizardState.activeRunId)}/batch`,
+        `/api/runs/${encodeURIComponent(runId)}/batch`,
         {
           method: 'POST',
           headers: {'Content-Type': 'application/json'},
@@ -1870,13 +3874,28 @@ function promptGenerateBatch(): void {
           }),
         },
       );
-      const box = document.getElementById('gen-batch-status-box');
-      if (box) {
-        box.classList.remove('hidden');
-        box.textContent =
-          `Dispatched (${readString(payload, 'mode')}): ` +
-          `status=${readString(payload, 'status')}`;
-      }
+      if (wizardState.activeRunId !== runId) return;
+      const mode = readString(payload, 'mode', 'worker');
+      const consoleUrl = sanitizeConsoleUrl(readString(payload, 'console_url'));
+      renderProgressCard('gen-batch-status-box', {
+        title: 'Step 3B Batch Staging Worker',
+        phase: 'starting',
+        status: 'queued',
+        message: `Dispatched via ${mode}. Starting worker...`,
+        current: 0,
+        total: 0,
+        percent: null,
+        currentItem: null,
+        startedAtMs: startMs,
+        links: buildWorkerConsoleLinks(consoleUrl),
+      });
+      scheduleBatchStagePoll(
+        runId,
+        'generate',
+        startMs,
+        BATCH_STAGE_MAX_ATTEMPTS,
+        consoleUrl,
+      );
       showToast('Step 3B Batch dispatched.', 'success');
     },
   );
@@ -1992,7 +4011,25 @@ function bindEvents(): void {
   document
     .getElementById('refresh-status-btn')
     ?.addEventListener('click', () => {
-      void handleRefreshStatus();
+      void handleRefreshStatus(false);
+    });
+  document
+    .getElementById('auto-refresh-toggle')
+    ?.addEventListener('change', (ev) => {
+      if (!(ev.target instanceof HTMLInputElement)) return;
+      if (ev.target.checked) {
+        wizardState.autoRefreshUserDisabled = false;
+        if (wizardState.activeRunId) {
+          void handleRefreshStatus(true);
+        }
+      } else {
+        wizardState.autoRefreshUserDisabled = true;
+        clearAutoRefreshTimer();
+        updateAutoRefreshStatus(
+          'paused',
+          `Auto-refresh paused · ${formatClockTime(new Date())}`,
+        );
+      }
     });
   document
     .getElementById('trigger-export-btn')
@@ -2023,19 +4060,38 @@ function bindEvents(): void {
 export const TEST_ONLY = {
   ApiRequestError,
   batchCodeToPillClass,
+  batchStageToMeta,
+  buildBatchConsoleUrlsFromStep,
+  buildUpdatedUrlSearch,
+  buildWorkerConsoleLinks,
+  clearAllTimers,
+  clearBatchStageTimer,
+  computeBatchStepperStates,
   formatBytes,
+  formatClockTime,
+  formatDuration,
+  mergeExportSummaryWithPersistedJobs,
+  parseBatchWorkers,
   parseExportSummary,
   parseGapAuditSummary,
   parsePilotGenerate,
   parsePilotUpscale,
   parsePositiveInt,
+  parseProgressResponse,
   parseRunDetail,
   parseRunList,
   parseSchemaColumns,
   parseServerConfig,
+  parseTimestampMs,
+  parseUrlRunAndStep,
   parseValidationSummary,
+  parseWorkerStatus,
+  phaseToLabel,
   readErrorMessage,
+  sanitizeConsoleUrl,
+  scheduleBatchStagePoll,
   toFieldMap,
+  wizardState,
 };
 
 if (typeof document !== 'undefined') {

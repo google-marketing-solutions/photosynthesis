@@ -38,14 +38,50 @@ def test_frontend_zero_unsafe_dom_sinks_and_no_native_dialogs():
         pattern, ts_text
     ), f"Forbidden sink or dialog matched in frontend/app.ts: {pattern}"
 
+  # Enforce strict TypeScript readability hygiene (zero as/any/new Promise).
+  strict_forbidden = (
+      r"\bas\s+[A-Z_a-z]",
+      r":\s*any\b",
+      r"\bnew\s+Promise\b",
+  )
+  for pattern in strict_forbidden:
+    assert not re.search(
+        pattern, ts_text
+    ), f"Forbidden TS pattern matched in frontend/app.ts: {pattern}"
+
 
 def test_index_html_csp_compliant_no_inline_scripts_or_handlers():
+  """Verifies index.html stays CSP-safe and exposes required progress IDs."""
   html_text = (FRONTEND_DIR / "index.html").read_text(encoding="utf-8")
   # Ensure script tags only load via src= and no inline event handlers exist.
   assert not re.search(r"<script(?![^>]*\bsrc=)[^>]*>", html_text, re.I)
   assert not re.search(r"\son[a-z]+\s*=", html_text, re.I)
   assert 'href="/static/styles.css"' in html_text
   assert 'type="module" src="/static/dist/app.js"' in html_text
+  # Verify progress UI containers and auto-refresh controls exist.
+  for required_id in (
+      "probe-progress-card",
+      "pilot-progress-card",
+      "export-progress-card",
+      "batch-steppers-container",
+      "auto-refresh-toggle",
+      "auto-refresh-status",
+  ):
+    assert f'id="{required_id}"' in html_text
+
+
+def test_styles_respect_reduced_motion_and_pure_english_ui():
+  """Verifies reduced-motion CSS fallbacks and pure English UI text."""
+  css_text = (FRONTEND_DIR / "styles.css").read_text(encoding="utf-8")
+  assert "prefers-reduced-motion: reduce" in css_text
+  assert "@keyframes progress-shimmer" in css_text
+  assert "@keyframes pulse-ring" in css_text
+
+  # Ensure all frontend UI text is pure English (zero CJK characters).
+  cjk_re = re.compile(r"[\u4e00-\u9fff]")
+  for filename in ("index.html", "app.ts", "styles.css"):
+    content = (FRONTEND_DIR / filename).read_text(encoding="utf-8")
+    assert not cjk_re.search(content), f"Non-English CJK found in {filename}"
 
 
 def test_fastapi_serves_frontend_and_static_assets_with_security_headers():
