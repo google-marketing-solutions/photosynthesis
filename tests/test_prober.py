@@ -16,9 +16,11 @@
 import io
 from unittest import mock
 
+from photosynthesis import prober
 from photosynthesis.prober import download_pil_rgb
 from photosynthesis.prober import fit_to_target
 from photosynthesis.prober import probe_url_dimensions
+from photosynthesis.prober import probe_urls_concurrent
 from photosynthesis.prober import verify_dns_public_ip
 from PIL import Image
 import pytest
@@ -110,3 +112,47 @@ def test_redirect_to_metadata_blocked_before_following():
     download_pil_rgb("https://cdn.example.com/start.jpg", sess, check_dns=False)
   # Only the initial request was made; metadata hop was blocked before GET.
   assert sess.get.call_count == 1
+
+
+def test_probe_urls_concurrent_emits_progress_events():
+  """Verifies concurrent probing emits start, completion, and cached events."""
+  events: list[dict[str, object]] = []
+  urls = [
+      "https://cdn.example.com/1.jpg",
+      "https://cdn.example.com/2.jpg",
+      "https://cdn.example.com/3.jpg",
+  ]
+  with mock.patch.object(
+      prober,
+      "probe_url_dimensions",
+      autospec=True,
+      return_value=[800, 600],
+  ):
+    result = probe_urls_concurrent(
+        urls,
+        existing_cache={},
+        max_workers=2,
+        check_dns=False,
+        progress_cb=events.append,
+    )
+
+  assert len(result) == 3
+  assert events[0]["phase"] == "probing"
+  assert events[0]["current"] == 0
+  assert events[0]["total"] == 3
+  assert events[0]["force"]
+  assert events[-1]["current"] == 3
+  assert events[-1]["total"] == 3
+  assert events[-1]["force"]
+  assert "Probing source image dimensions (3/3)" in str(events[-1]["message"])
+
+  # Cached URLs immediately report cached completion.
+  cached_events: list[dict[str, object]] = []
+  probe_urls_concurrent(
+      urls,
+      existing_cache=result,
+      check_dns=False,
+      progress_cb=cached_events.append,
+  )
+  assert len(cached_events) == 1
+  assert "already cached" in str(cached_events[0]["message"]).lower()

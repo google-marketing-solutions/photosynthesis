@@ -13,17 +13,25 @@
 # limitations under the License.
 """Execution engine shared by FastAPI BFF and Cloud Run Job workers."""
 
-import datetime
+from collections.abc import Callable
 import json
 import logging
+import os
 import threading
+import time
+import types
 from typing import Any
 
 from photosynthesis.exporter import collect_status_and_export
+from photosynthesis.gcs_store import CancellableTimer
 from photosynthesis.gcs_store import GcsRunStore
+from photosynthesis.gcs_store import ThrottledJsonWriter
+from photosynthesis.models import build_cloud_run_console_url
+from photosynthesis.models import build_vertex_batch_console_url
 from photosynthesis.models import CatalogItem
 from photosynthesis.models import MODEL_FLASH_IMAGE
 from photosynthesis.models import MODEL_LANCZOS
+from photosynthesis.models import utc_now_iso
 from photosynthesis.prober import probe_urls_concurrent
 from photosynthesis.vertex_runner import build_and_submit_vertex_batch
 from photosynthesis.vertex_runner import build_generation_task_specs
@@ -36,9 +44,11 @@ from photosynthesis.vertex_runner import run_upscale_pilot
 
 logger = logging.getLogger(__name__)
 
-
-def _utc_now_iso() -> str:
-  return datetime.datetime.now(datetime.timezone.utc).isoformat()
+DEFAULT_PROGRESS_THROTTLE_SEC = 1.2
+BATCH_STEP_STATUS_PATHS = types.MappingProxyType({
+    "submit_upscale": "state/batch_status_upscale.json",
+    "submit_generate": "state/batch_status_generate.json",
+})
 
 
 def _write_worker_status(
@@ -47,16 +57,319 @@ def _write_worker_status(
     status: str,
     detail: dict[str, Any] | None = None,
     error: str = "",
+    *,
+    phase: str | None = None,
+    message: str = "",
+    current: int = 0,
+    total: int = 0,
+    percent: int | None = None,
+    current_item: dict[str, Any] | None = None,
+    started_at: str | None = None,
+    console_url: str = "",
+    batch_console_urls: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
+  now_iso = utc_now_iso()
+  resolved_phase = phase or (
+      "completed"
+      if status == "completed"
+      else ("failed" if status == "failed" else "starting")
+  )
   payload = {
       "action": action,
+      "job_type": action,
+      "step": action,
       "status": status,
-      "updated_at": _utc_now_iso(),
+      "phase": resolved_phase,
+      "message": message,
+      "current": int(current),
+      "total": int(total),
+      "percent": percent,
+      "current_item": current_item,
+      "console_url": console_url,
+      "batch_console_urls": list(batch_console_urls or []),
+      "started_at": started_at or now_iso,
+      "updated_at": now_iso,
       "detail": detail or {},
       "error": error,
   }
   store.write_json("state/worker_status.json", payload)
+  step_path = BATCH_STEP_STATUS_PATHS.get(action)
+  if step_path:
+    store.write_json(step_path, payload)
   return payload
+
+
+class ProgressReporter:
+  """Thread-safe throttled reporter enforcing a strict per-object min interval.
+
+  Attributes:
+    store: Backing GCS run store.
+    step: Pipeline action identifier (e.g. `probe`, `submit_upscale`).
+    throttle_sec: Minimum interval in seconds between writes per GCS object.
+    started_at: ISO-8601 UTC start timestamp preserved across updates.
+    console_url: Cloud Run worker Cloud Console deep link retained on updates.
+    batch_console_urls: List of Vertex AI batch shard Cloud Console links.
+  """
+
+  def __init__(
+      self,
+      store: GcsRunStore,
+      step: str,
+      throttle_sec: float = DEFAULT_PROGRESS_THROTTLE_SEC,
+      started_at: str | None = None,
+      clock: Callable[[], float] | None = None,
+      sleep_fn: Callable[[float], None] | None = None,
+      timer_factory: (
+          Callable[[float, Callable[[], None]], CancellableTimer] | None
+      ) = None,
+      console_url: str = "",
+      initial_write_ts: float | None = None,
+  ):
+    """Initializes a throttled progress reporter for a single job step.
+
+    Args:
+      store: Backing GCS run store.
+      step: Pipeline action identifier (e.g. `probe`, `submit_upscale`).
+      throttle_sec: Minimum interval in seconds between GCS writes per object.
+      started_at: Optional inherited ISO-8601 UTC start timestamp; passing None
+        defaults to the current UTC timestamp.
+      clock: Optional monotonic clock callable; defaults to `time.monotonic`.
+      sleep_fn: Optional sleep callable used for terminal flush backoff;
+        defaults to `time.sleep`.
+      timer_factory: Optional cancellable timer factory for trailing flushes;
+        defaults to a daemon `threading.Timer`.
+      console_url: Optional Cloud Run console deep link to retain on updates.
+      initial_write_ts: Optional timestamp of a preceding external status write;
+        passing None allows an immediate first write.
+    """
+    self.store = store
+    self.step = step
+    self.throttle_sec = max(0.0, float(throttle_sec))
+    self.started_at = started_at or utc_now_iso()
+    self.console_url = console_url
+    self.batch_console_urls: list[dict[str, Any]] = []
+    self._clock = clock or time.monotonic
+    self._sleep = sleep_fn or time.sleep
+    self._lock = threading.Lock()
+    self._last_phase: str | None = None
+    self._last_current: int = 0
+    self._last_total: int = 0
+    self._global_writer = ThrottledJsonWriter(
+        store,
+        "state/worker_status.json",
+        min_interval_sec=self.throttle_sec,
+        clock=self._clock,
+        sleep_fn=self._sleep,
+        timer_factory=timer_factory,
+        initial_write_ts=initial_write_ts,
+    )
+    step_path = BATCH_STEP_STATUS_PATHS.get(step)
+    self._step_writer: ThrottledJsonWriter | None = None
+    if step_path:
+      self._step_writer = ThrottledJsonWriter(
+          store,
+          step_path,
+          min_interval_sec=self.throttle_sec,
+          clock=self._clock,
+          sleep_fn=self._sleep,
+          timer_factory=timer_factory,
+          initial_write_ts=initial_write_ts,
+      )
+
+  def flush_pending(self) -> bool:
+    """Flushes any pending trailing-edge progress snapshots."""
+    flushed_global = self._global_writer.flush_pending()
+    flushed_step = (
+        self._step_writer.flush_pending()
+        if self._step_writer is not None
+        else False
+    )
+    return flushed_global or flushed_step
+
+  def _build_payload(
+      self,
+      phase: str,
+      message: str,
+      *,
+      current: int,
+      total: int,
+      percent: int | None,
+      current_item: dict[str, Any] | None,
+      status: str,
+      detail: dict[str, Any] | None,
+      error: str,
+  ) -> dict[str, Any]:
+    """Builds a normalized worker status payload for GCS persistence."""
+    cur_int = max(0, int(current))
+    tot_int = max(0, int(total))
+    if percent is None:
+      if tot_int > 0:
+        pct_val: int | None = max(
+            0, min(100, int(round((cur_int / tot_int) * 100)))
+        )
+      else:
+        pct_val = None
+    else:
+      pct_val = max(0, min(100, int(percent)))
+    return {
+        "action": self.step,
+        "job_type": self.step,
+        "step": self.step,
+        "status": status,
+        "phase": phase,
+        "message": message,
+        "current": cur_int,
+        "total": tot_int,
+        "percent": pct_val,
+        "current_item": current_item,
+        "console_url": self.console_url,
+        "batch_console_urls": list(self.batch_console_urls),
+        "started_at": self.started_at,
+        "updated_at": utc_now_iso(),
+        "detail": detail or {},
+        "error": error,
+    }
+
+  def update(
+      self,
+      phase: str,
+      message: str,
+      *,
+      current: int = 0,
+      total: int = 0,
+      percent: int | None = None,
+      current_item: dict[str, Any] | None = None,
+      status: str = "running",
+      detail: dict[str, Any] | None = None,
+      error: str = "",
+      console_url: str | None = None,
+      batch_console_urls: list[dict[str, Any]] | None = None,
+  ) -> dict[str, Any] | None:
+    """Records a progress or terminal status update enforcing min interval.
+
+    Non-terminal updates (`status == "running"`) inside the throttle window are
+    coalesced and flushed on the trailing edge; terminal updates (`completed` or
+    `failed`) sleep out any remaining window and retry transient write failures.
+
+    Args:
+      phase: Pipeline phase identifier.
+      message: Human-readable status text.
+      current: Current item index or completed count.
+      total: Total expected items.
+      percent: Explicit completion percentage (0-100), or None to compute.
+      current_item: Optional active SKU metadata dictionary.
+      status: Worker lifecycle state (`running`, `completed`, `failed`).
+      detail: Optional structured diagnostic metadata.
+      error: Error description when `status` is `failed`.
+      console_url: Optional Cloud Run console deep link to retain.
+      batch_console_urls: Optional list of Vertex AI batch console links.
+
+    Returns:
+      The persisted status payload if written immediately, or None if throttled.
+
+    Raises:
+      Exception: Re-raises the first terminal GCS write error after attempting
+        both global and per-step status writes.
+    """
+    with self._lock:
+      if console_url is not None:
+        self.console_url = console_url
+      if batch_console_urls is not None:
+        self.batch_console_urls = list(batch_console_urls)
+      payload = self._build_payload(
+          phase=phase,
+          message=message,
+          current=current,
+          total=total,
+          percent=percent,
+          current_item=current_item,
+          status=status,
+          detail=detail,
+          error=error,
+      )
+      self._last_phase = phase
+      self._last_current = payload["current"]
+      self._last_total = payload["total"]
+
+      is_terminal = status in ("completed", "failed")
+      first_exc: Exception | None = None
+      wrote_global = False
+      wrote_step = False
+      try:
+        wrote_global = self._global_writer.write(payload, terminal=is_terminal)
+      except Exception as exc:
+        first_exc = exc
+      if self._step_writer is not None:
+        try:
+          wrote_step = self._step_writer.write(payload, terminal=is_terminal)
+        except Exception as exc:
+          if first_exc is None:
+            first_exc = exc
+      if first_exc is not None:
+        raise first_exc
+      return payload if (wrote_global or wrote_step) else None
+
+  def emit(self, event: dict[str, Any]) -> dict[str, Any] | None:
+    """Callback adapter accepting progress event dicts from pipeline modules.
+
+    Args:
+      event: Progress event dictionary containing optional `phase`, `message`,
+        `current`, `total`, `percent`, `current_item`, `status`, `detail`, and
+        `error` keys.
+
+    Returns:
+      The written status payload if flushed immediately, or None if coalesced.
+    """
+    return self.update(
+        phase=str(event.get("phase") or self._last_phase or "starting"),
+        message=str(event.get("message") or ""),
+        current=int(event.get("current", self._last_current) or 0),
+        total=int(event.get("total", self._last_total) or 0),
+        percent=event.get("percent"),
+        current_item=event.get("current_item"),
+        status=str(event.get("status") or "running"),
+        detail=event.get("detail"),
+        error=str(event.get("error") or ""),
+    )
+
+  def complete(
+      self,
+      message: str,
+      detail: dict[str, Any] | None = None,
+      current: int | None = None,
+      total: int | None = None,
+      batch_console_urls: list[dict[str, Any]] | None = None,
+  ) -> dict[str, Any]:
+    """Sleeps out any remaining throttle window and writes completed status."""
+    final_total = self._last_total if total is None else max(0, int(total))
+    final_current = final_total if current is None else max(0, int(current))
+    payload = self.update(
+        phase="completed",
+        message=message,
+        current=final_current,
+        total=final_total,
+        percent=100,
+        current_item=None,
+        status="completed",
+        detail=detail,
+        batch_console_urls=batch_console_urls,
+    )
+    return payload or {}
+
+  def fail(self, error: str, message: str | None = None) -> dict[str, Any]:
+    """Sleeps out any remaining throttle window and writes failed status."""
+    short_err = (error or "Unknown error")[:400]
+    payload = self.update(
+        phase="failed",
+        message=message or f"Task failed: {short_err[:160]}",
+        current=self._last_current,
+        total=self._last_total,
+        percent=None,
+        current_item=None,
+        status="failed",
+        error=short_err,
+    )
+    return payload or {}
 
 
 def _load_catalog(store: GcsRunStore) -> list[CatalogItem]:
@@ -66,6 +379,251 @@ def _load_catalog(store: GcsRunStore) -> list[CatalogItem]:
   return [CatalogItem.from_dict(entry) for entry in raw]
 
 
+def run_probe_job(
+    store: GcsRunStore,
+    items: list[CatalogItem],
+    meta: dict[str, Any],
+    reporter: ProgressReporter,
+    check_dns: bool = True,
+) -> dict[str, Any]:
+  """Probes catalog source image dimensions and persists gap analysis."""
+  target_w = int(meta.get("target_w", 1500))
+  target_h = int(meta.get("target_h", 1500))
+  existing_cache = (
+      store.read_json("cache/url_dimensions_cache.json", default={}) or {}
+  )
+  urls = [it.image_link for it in items if it.image_link]
+  dims_map = probe_urls_concurrent(
+      urls,
+      existing_cache=existing_cache,
+      check_dns=check_dns,
+      progress_cb=reporter.emit,
+  )
+  store.write_json("cache/url_dimensions_cache.json", dims_map)
+  gaps = compute_catalog_gaps(
+      items,
+      dims_map,
+      target_w=target_w,
+      target_h=target_h,
+      run_upscale=bool(meta.get("run_upscale", True)),
+      run_generate=bool(meta.get("run_generate", True)),
+      upscale_model=str(meta.get("upscale_model", MODEL_FLASH_IMAGE)),
+      generation_model=str(meta.get("generation_model", MODEL_FLASH_IMAGE)),
+  )
+  store.write_json("state/catalog.json", [it.to_dict() for it in items])
+  meta["gaps"] = gaps
+  meta["probed"] = True
+  meta["updated_at"] = utc_now_iso()
+  store.write_json("state/run_meta.json", meta)
+  return {"gaps": gaps}
+
+
+def run_pilot_upscale(
+    store: GcsRunStore,
+    items: list[CatalogItem],
+    meta: dict[str, Any],
+    params: dict[str, Any],
+    vertex_client: Any,
+    reporter: ProgressReporter,
+    check_dns: bool = True,
+) -> dict[str, Any]:
+  """Runs Step 2A real-time main image upscaling pilot with live progress."""
+  target_w = int(meta.get("target_w", 1500))
+  target_h = int(meta.get("target_h", 1500))
+  fit_mode = str(params.get("fit_mode") or meta.get("fit_mode", "pad"))
+  model_name = str(
+      params.get("model") or meta.get("upscale_model", MODEL_FLASH_IMAGE)
+  )
+  count = max(1, min(10, int(params.get("count", 10))))
+  return run_upscale_pilot(
+      items,
+      store,
+      vertex_client,
+      model_name=model_name,
+      target_w=target_w,
+      target_h=target_h,
+      fit_mode=fit_mode,
+      pilot_count=count,
+      check_dns=check_dns,
+      progress_cb=reporter.emit,
+  )
+
+
+def run_pilot_generate(
+    store: GcsRunStore,
+    items: list[CatalogItem],
+    meta: dict[str, Any],
+    params: dict[str, Any],
+    vertex_client: Any,
+    reporter: ProgressReporter,
+    check_dns: bool = True,
+) -> dict[str, Any]:
+  """Runs Step 3A real-time studio & lifestyle pilot with live progress."""
+  target_w = int(meta.get("target_w", 1500))
+  target_h = int(meta.get("target_h", 1500))
+  fit_mode = str(params.get("fit_mode") or meta.get("fit_mode", "pad"))
+  model_name = str(
+      params.get("model") or meta.get("generation_model", MODEL_FLASH_IMAGE)
+  )
+  count = max(1, min(10, int(params.get("count", 10))))
+  return run_generation_pilot(
+      items,
+      store,
+      vertex_client,
+      model_name=model_name,
+      target_w=target_w,
+      target_h=target_h,
+      fit_mode=fit_mode,
+      pilot_count=count,
+      check_dns=check_dns,
+      progress_cb=reporter.emit,
+  )
+
+
+def run_batch_upscale(
+    store: GcsRunStore,
+    items: list[CatalogItem],
+    meta: dict[str, Any],
+    params: dict[str, Any],
+    vertex_client: Any,
+    reporter: ProgressReporter,
+    check_dns: bool = True,
+    project_id: str = "",
+) -> dict[str, Any]:
+  """Runs Step 2B Lanczos or Vertex AI Batch upscale submission."""
+  target_w = int(meta.get("target_w", 1500))
+  target_h = int(meta.get("target_h", 1500))
+  fit_mode = str(params.get("fit_mode") or meta.get("fit_mode", "pad"))
+  model_name = str(
+      params.get("model") or meta.get("upscale_model", MODEL_FLASH_IMAGE)
+  )
+  scope = str(params.get("scope") or "all")
+  max_items = int(params.get("max_items") or 0)
+  retry_failed_only = bool(params.get("retry_failed_only", False))
+  force_resubmit = bool(params.get("force_resubmit", False))
+  specs = build_upscale_task_specs(
+      items, target_w, target_h, scope=scope, max_items=max_items
+  )
+  if model_name == MODEL_LANCZOS:
+    return run_lanczos_batch(
+        specs,
+        store,
+        target_w=target_w,
+        target_h=target_h,
+        fit_mode=fit_mode,
+        force_resubmit=force_resubmit,
+        retry_failed_only=retry_failed_only,
+        check_dns=check_dns,
+        progress_cb=reporter.emit,
+    )
+  return build_and_submit_vertex_batch(
+      step_tag="step4_upscale",
+      model_name=model_name,
+      task_specs=specs,
+      vertex_client=vertex_client,
+      store=store,
+      target_w=target_w,
+      target_h=target_h,
+      fit_mode=fit_mode,
+      force_resubmit=force_resubmit,
+      retry_failed_only=retry_failed_only,
+      check_dns=check_dns,
+      progress_cb=reporter.emit,
+      project_id=project_id,
+  )
+
+
+def run_batch_generate(
+    store: GcsRunStore,
+    items: list[CatalogItem],
+    meta: dict[str, Any],
+    params: dict[str, Any],
+    vertex_client: Any,
+    reporter: ProgressReporter,
+    check_dns: bool = True,
+    project_id: str = "",
+) -> dict[str, Any]:
+  """Runs Step 3B Vertex AI Batch generation submission with live progress."""
+  target_w = int(meta.get("target_w", 1500))
+  target_h = int(meta.get("target_h", 1500))
+  fit_mode = str(params.get("fit_mode") or meta.get("fit_mode", "pad"))
+  model_name = str(
+      params.get("model") or meta.get("generation_model", MODEL_FLASH_IMAGE)
+  )
+  gen_life = bool(params.get("generate_lifestyle", True))
+  gen_add = bool(params.get("generate_additional", True))
+  max_items = int(params.get("max_items") or 0)
+  retry_failed_only = bool(params.get("retry_failed_only", False))
+  force_resubmit = bool(params.get("force_resubmit", False))
+  specs = build_generation_task_specs(
+      items,
+      target_w,
+      target_h,
+      generate_lifestyle=gen_life,
+      generate_additional=gen_add,
+      max_items=max_items,
+  )
+  return build_and_submit_vertex_batch(
+      step_tag="step5_generate",
+      model_name=model_name,
+      task_specs=specs,
+      vertex_client=vertex_client,
+      store=store,
+      target_w=target_w,
+      target_h=target_h,
+      fit_mode=fit_mode,
+      force_resubmit=force_resubmit,
+      retry_failed_only=retry_failed_only,
+      check_dns=check_dns,
+      progress_cb=reporter.emit,
+      project_id=project_id,
+  )
+
+
+def run_export_job(
+    store: GcsRunStore,
+    items: list[CatalogItem],
+    params: dict[str, Any],
+    vertex_client: Any,
+    reporter: ProgressReporter,
+    project_id: str = "",
+) -> dict[str, Any]:
+  """Polls batch jobs, unpacks finished outputs, and exports ZIPs + CSV."""
+  build_zips = bool(params.get("build_zips", True))
+  return collect_status_and_export(
+      store,
+      vertex_client,
+      items,
+      build_zips=build_zips,
+      progress_cb=reporter.emit,
+      project_id=project_id,
+  )
+
+
+def _extract_batch_console_urls(
+    result: dict[str, Any], project_id: str
+) -> list[dict[str, Any]]:
+  """Extracts [{shard, job_name, console_url}] from a batch submit result."""
+  state = result.get("state")
+  if not isinstance(state, dict):
+    return []
+  entries: list[dict[str, Any]] = []
+  for job in state.get("jobs") or []:
+    job_name = str(job.get("job_name") or "")
+    url = str(job.get("console_url") or "") or build_vertex_batch_console_url(
+        job_name, project_id=project_id
+    )
+    if url:
+      raw_shard = job.get("shard")
+      shard_num = int(raw_shard) if raw_shard is not None else len(entries) + 1
+      entries.append({
+          "shard": shard_num,
+          "job_name": job_name,
+          "console_url": url,
+      })
+  return entries
+
+
 def execute_action(
     action: str,
     store: GcsRunStore,
@@ -73,16 +631,67 @@ def execute_action(
     payload: dict[str, Any] | None = None,
     vertex_client: Any = None,
     check_dns: bool = True,
+    initial_write_ts: float | None = None,
+    throttle_sec: float = DEFAULT_PROGRESS_THROTTLE_SEC,
 ) -> dict[str, Any]:
   """Executes a pipeline stage for a run and persists updated state to GCS."""
   params = payload or {}
-  _write_worker_status(store, action, "running", {"params": params})
+  step_path = BATCH_STEP_STATUS_PATHS.get(action)
+  prior_status = (
+      (store.read_json(step_path, default={}) or {})
+      if step_path
+      else (store.read_json("state/worker_status.json", default={}) or {})
+  )
+  inherited_console_url = ""
+  if prior_status.get("step") == action and prior_status.get("status") in (
+      "queued",
+      "running",
+  ):
+    inherited_console_url = str(prior_status.get("console_url") or "")
+  cloud_run_exec = os.environ.get("CLOUD_RUN_EXECUTION", "").strip()
+  if cloud_run_exec and project:
+    env_region = os.environ.get("GCP_REGION", "").strip()
+    env_job = (
+        os.environ.get("CLOUD_RUN_JOB", "").strip()
+        or os.environ.get("CLOUD_RUN_JOB_NAME", "").strip()
+    )
+    if cloud_run_exec.startswith("projects/"):
+      exec_resource = cloud_run_exec
+    elif env_region and env_job:
+      exec_resource = (
+          f"projects/{project}/locations/{env_region}/jobs/{env_job}/"
+          f"executions/{cloud_run_exec}"
+      )
+    else:
+      exec_resource = ""
+    env_console_url = build_cloud_run_console_url(
+        project, env_region, env_job, exec_resource
+    )
+    if env_console_url:
+      inherited_console_url = env_console_url
+  inherited_started_at: str | None = None
+  if (
+      prior_status.get("step") == action
+      and prior_status.get("status") == "queued"
+  ):
+    inherited_started_at = str(prior_status.get("started_at") or "") or None
+  reporter = ProgressReporter(
+      store=store,
+      step=action,
+      throttle_sec=throttle_sec,
+      started_at=inherited_started_at or None,
+      console_url=inherited_console_url,
+      initial_write_ts=initial_write_ts,
+  )
+  batch_console_urls: list[dict[str, Any]] = []
   try:
+    reporter.update(
+        phase="starting",
+        message=f"Starting {action.replace('_', ' ')}...",
+        detail={"params": params},
+    )
     meta = store.read_json("state/run_meta.json", default={}) or {}
     items = _load_catalog(store)
-    target_w = int(meta.get("target_w", 1500))
-    target_h = int(meta.get("target_h", 1500))
-    fit_mode = str(params.get("fit_mode") or meta.get("fit_mode", "pad"))
 
     def _get_vertex(model_name: str) -> Any:
       if model_name == MODEL_LANCZOS:
@@ -90,151 +699,131 @@ def execute_action(
       return vertex_client or create_vertex_client(project)
 
     if action == "probe":
-      existing_cache = (
-          store.read_json("cache/url_dimensions_cache.json", default={}) or {}
-      )
-      dims_map = probe_urls_concurrent(
-          [it.image_link for it in items if it.image_link],
-          existing_cache=existing_cache,
-          check_dns=check_dns,
-      )
-      store.write_json("cache/url_dimensions_cache.json", dims_map)
-      gaps = compute_catalog_gaps(
-          items,
-          dims_map,
-          target_w=target_w,
-          target_h=target_h,
-          run_upscale=bool(meta.get("run_upscale", True)),
-          run_generate=bool(meta.get("run_generate", True)),
-          upscale_model=str(meta.get("upscale_model", MODEL_FLASH_IMAGE)),
-          generation_model=str(meta.get("generation_model", MODEL_FLASH_IMAGE)),
-      )
-      store.write_json("state/catalog.json", [it.to_dict() for it in items])
-      meta["gaps"] = gaps
-      meta["probed"] = True
-      meta["updated_at"] = _utc_now_iso()
-      store.write_json("state/run_meta.json", meta)
-      result = {"gaps": gaps}
+      result = run_probe_job(store, items, meta, reporter, check_dns=check_dns)
+      done_msg = f"Probed {len(items)} catalog SKU(s) and computed gap sizing."
 
     elif action == "pilot_upscale":
       model_name = str(
           params.get("model") or meta.get("upscale_model", MODEL_FLASH_IMAGE)
       )
-      count = max(1, min(10, int(params.get("count", 10))))
-      result = run_upscale_pilot(
-          items,
+      result = run_pilot_upscale(
           store,
+          items,
+          meta,
+          params,
           _get_vertex(model_name),
-          model_name=model_name,
-          target_w=target_w,
-          target_h=target_h,
-          fit_mode=fit_mode,
-          pilot_count=count,
+          reporter,
           check_dns=check_dns,
+      )
+      done_msg = (
+          f"Upscale pilot finished ({result.get('ok_count', 0)}/"
+          f"{result.get('count', 0)} succeeded)."
       )
 
     elif action == "pilot_generate":
       model_name = str(
           params.get("model") or meta.get("generation_model", MODEL_FLASH_IMAGE)
       )
-      count = max(1, min(10, int(params.get("count", 10))))
-      result = run_generation_pilot(
-          items,
+      result = run_pilot_generate(
           store,
+          items,
+          meta,
+          params,
           _get_vertex(model_name),
-          model_name=model_name,
-          target_w=target_w,
-          target_h=target_h,
-          fit_mode=fit_mode,
-          pilot_count=count,
+          reporter,
           check_dns=check_dns,
+      )
+      done_msg = (
+          f"Generation pilot finished ({result.get('ok_assets', 0)} asset(s)"
+          f" across {result.get('count', 0)} SKU(s))."
       )
 
     elif action == "submit_upscale":
       model_name = str(
           params.get("model") or meta.get("upscale_model", MODEL_FLASH_IMAGE)
       )
-      scope = str(params.get("scope") or "all")
-      max_items = int(params.get("max_items") or 0)
-      retry_failed_only = bool(params.get("retry_failed_only", False))
-      force_resubmit = bool(params.get("force_resubmit", False))
-      specs = build_upscale_task_specs(
-          items, target_w, target_h, scope=scope, max_items=max_items
+      result = run_batch_upscale(
+          store,
+          items,
+          meta,
+          params,
+          _get_vertex(model_name),
+          reporter,
+          check_dns=check_dns,
+          project_id=project,
       )
+      batch_console_urls = _extract_batch_console_urls(result, project)
       if model_name == MODEL_LANCZOS:
-        result = run_lanczos_batch(
-            specs,
-            store,
-            target_w=target_w,
-            target_h=target_h,
-            fit_mode=fit_mode,
-            force_resubmit=force_resubmit,
-            retry_failed_only=retry_failed_only,
-            check_dns=check_dns,
+        done_msg = (
+            f"Pillow Lanczos upscaling complete ({result.get('ok_count', 0)}"
+            f" succeeded, {result.get('reused_count', 0)} reused)."
+        )
+      elif result.get("already_submitted"):
+        done_msg = "Main upscaling batch was already submitted."
+      elif result.get("already_complete"):
+        done_msg = (
+            "All main upscale tasks already completed"
+            f" ({result.get('reused_count', 0)} reused)."
         )
       else:
-        result = build_and_submit_vertex_batch(
-            step_tag="step4_upscale",
-            model_name=model_name,
-            task_specs=specs,
-            vertex_client=_get_vertex(model_name),
-            store=store,
-            target_w=target_w,
-            target_h=target_h,
-            fit_mode=fit_mode,
-            force_resubmit=force_resubmit,
-            retry_failed_only=retry_failed_only,
-            check_dns=check_dns,
+        done_msg = (
+            f"Submitted {result.get('submitted_count', 0)} main upscale"
+            " request(s) to Vertex AI Batch."
         )
 
     elif action == "submit_generate":
       model_name = str(
           params.get("model") or meta.get("generation_model", MODEL_FLASH_IMAGE)
       )
-      gen_life = bool(params.get("generate_lifestyle", True))
-      gen_add = bool(params.get("generate_additional", True))
-      max_items = int(params.get("max_items") or 0)
-      retry_failed_only = bool(params.get("retry_failed_only", False))
-      force_resubmit = bool(params.get("force_resubmit", False))
-      specs = build_generation_task_specs(
+      result = run_batch_generate(
+          store,
           items,
-          target_w,
-          target_h,
-          generate_lifestyle=gen_life,
-          generate_additional=gen_add,
-          max_items=max_items,
-      )
-      result = build_and_submit_vertex_batch(
-          step_tag="step5_generate",
-          model_name=model_name,
-          task_specs=specs,
-          vertex_client=_get_vertex(model_name),
-          store=store,
-          target_w=target_w,
-          target_h=target_h,
-          fit_mode=fit_mode,
-          force_resubmit=force_resubmit,
-          retry_failed_only=retry_failed_only,
+          meta,
+          params,
+          _get_vertex(model_name),
+          reporter,
           check_dns=check_dns,
+          project_id=project,
       )
+      batch_console_urls = _extract_batch_console_urls(result, project)
+      if result.get("already_submitted"):
+        done_msg = "Generation batch was already submitted."
+      elif result.get("already_complete"):
+        done_msg = (
+            "All generation tasks already completed"
+            f" ({result.get('reused_count', 0)} reused)."
+        )
+      else:
+        done_msg = (
+            f"Submitted {result.get('submitted_count', 0)} generation"
+            " request(s) to Vertex AI Batch."
+        )
 
     elif action == "export":
-      build_zips = bool(params.get("build_zips", True))
       client = vertex_client or (
           create_vertex_client(project) if project else None
       )
-      result = collect_status_and_export(
-          store, client, items, build_zips=build_zips
+      result = run_export_job(
+          store, items, params, client, reporter, project_id=project
       )
+      zips_count = (result.get("zips") or {}).get("zip_parts", 0)
+      done_msg = f"Export complete ({zips_count} ZIP archive(s) ready)."
 
     else:
       raise ValueError(f"Unsupported worker action: '{action}'.")
 
-    _write_worker_status(store, action, "completed", {"summary": result})
+    reporter.complete(
+        done_msg,
+        detail={"summary": result},
+        batch_console_urls=batch_console_urls,
+    )
     return result
   except Exception as exc:
     logger.exception("Worker action '%s' failed", action)
-    _write_worker_status(store, action, "failed", error=str(exc)[:400])
+    try:
+      reporter.fail(str(exc))
+    except Exception:
+      logger.exception("Failed persisting worker error state for '%s'", action)
     raise
 
 
@@ -275,14 +864,26 @@ class JobDispatcher:
           vertex_client=vertex_client,
           check_dns=check_dns,
       )
-      return {"mode": "sync", "status": "completed", "result": result}
+      return {
+          "mode": "sync",
+          "status": "completed",
+          "console_url": "",
+          "result": result,
+      }
 
     if self.enable_cloud_run_jobs:
       return self._dispatch_cloud_run_job(action, run_id, store, payload or {})
 
     _write_worker_status(
-        store, action, "queued", {"mode": "local_thread", "params": payload}
+        store,
+        action,
+        "queued",
+        {"mode": "local_thread", "params": payload},
+        phase="starting",
+        message=f"Queued background worker for {action.replace('_', ' ')}...",
+        console_url="",
     )
+    queued_write_ts = time.monotonic()
 
     def _bg() -> None:
       try:
@@ -293,13 +894,14 @@ class JobDispatcher:
             payload=payload,
             vertex_client=vertex_client,
             check_dns=check_dns,
+            initial_write_ts=queued_write_ts,
         )
       except Exception:
         logger.warning("Background thread action %s failed", action)
 
     thread = threading.Thread(target=_bg, daemon=True)
     thread.start()
-    return {"mode": "local_thread", "status": "queued"}
+    return {"mode": "local_thread", "status": "queued", "console_url": ""}
 
   def _dispatch_cloud_run_job(
       self,
@@ -329,14 +931,64 @@ class JobDispatcher:
             ]
         ),
     )
+    started_at = utc_now_iso()
+    fallback_console_url = build_cloud_run_console_url(
+        self.project, self.region, self.cloud_run_job_name
+    )
     _write_worker_status(
-        store, action, "queued", {"mode": "cloud_run_job", "job": job_resource}
+        store,
+        action,
+        "queued",
+        {
+            "mode": "cloud_run_job",
+            "job": job_resource,
+            "execution": "",
+        },
+        phase="starting",
+        message=(
+            f"Queued Cloud Run Job worker for {action.replace('_', ' ')}..."
+        ),
+        started_at=started_at,
+        console_url=fallback_console_url,
     )
     operation = client.run_job(request=req)
     exec_name = getattr(getattr(operation, "metadata", None), "name", "")
+    console_url = (
+        build_cloud_run_console_url(
+            self.project, self.region, self.cloud_run_job_name, exec_name
+        )
+        or fallback_console_url
+    )
+    # Only enrich the queued record with the execution-specific console link if
+    # the worker has not already started running or completed.
+    if console_url != fallback_console_url:
+      step_path = BATCH_STEP_STATUS_PATHS.get(action)
+      check_path = step_path or "state/worker_status.json"
+      current_state = store.read_json(check_path, default={}) or {}
+      if (
+          current_state.get("status") == "queued"
+          and current_state.get("started_at") == started_at
+      ):
+        _write_worker_status(
+            store,
+            action,
+            "queued",
+            {
+                "mode": "cloud_run_job",
+                "job": job_resource,
+                "execution": exec_name,
+            },
+            phase="starting",
+            message=(
+                f"Queued Cloud Run Job worker for {action.replace('_', ' ')}..."
+            ),
+            started_at=started_at,
+            console_url=console_url,
+        )
     return {
         "mode": "cloud_run_job",
         "status": "queued",
         "job": job_resource,
         "execution": exec_name,
+        "console_url": console_url,
     }

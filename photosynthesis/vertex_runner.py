@@ -14,6 +14,7 @@
 """Vertex AI Gemini image generation pilots, Lanczos worker, and Batch jobs."""
 
 from collections import Counter
+from collections.abc import Callable
 import concurrent.futures as cf
 import io
 import json
@@ -22,10 +23,14 @@ import random
 import threading
 import time
 from typing import Any
+from typing import NamedTuple
 
 from google import genai
 from google.genai import types
+from photosynthesis.gcs_store import CancellableTimer
 from photosynthesis.gcs_store import GcsRunStore
+from photosynthesis.gcs_store import ThrottledJsonWriter
+from photosynthesis.models import build_vertex_batch_console_url
 from photosynthesis.models import CatalogItem
 from photosynthesis.models import closest_aspect_ratio
 from photosynthesis.models import compute_net_additional_angles
@@ -37,6 +42,8 @@ from photosynthesis.models import MODEL_LANCZOS
 from photosynthesis.models import pick_vertex_image_size
 from photosynthesis.models import safe_filename_id
 from photosynthesis.models import short_sha
+from photosynthesis.models import to_iso_utc
+from photosynthesis.models import utc_now_iso
 from photosynthesis.prober import download_pil_rgb
 from photosynthesis.prober import fit_to_target
 from photosynthesis.prober import make_http_session
@@ -359,6 +366,26 @@ def _encode_jpeg_bytes(im: Image.Image, quality: int = 92) -> bytes:
   return buf.getvalue()
 
 
+def _short_title(title: str, max_len: int = 44) -> str:
+  """Returns a concise single-line title suitable for live progress messages."""
+  cleaned = " ".join((title or "").split())
+  if len(cleaned) <= max_len:
+    return cleaned
+  return f"{cleaned[: max_len - 3].rstrip()}..."
+
+
+class _PlannedPilotAsset(NamedTuple):
+  """Single scheduled image generation task within a generation pilot."""
+
+  asset_kind: str
+  task_key: str
+  step_name: str
+  prompt: str
+  final_rel: str
+  slot_idx: int
+  asset_label: str
+
+
 def run_upscale_pilot(
     items: list[CatalogItem],
     store: GcsRunStore,
@@ -369,11 +396,55 @@ def run_upscale_pilot(
     fit_mode: str = "pad",
     pilot_count: int = 10,
     check_dns: bool = True,
+    progress_cb: Callable[[dict[str, Any]], None] | None = None,
+    on_result_cb: Callable[[dict[str, Any]], None] | None = None,
+    pilot_write_throttle_sec: float = 1.2,
+    clock: Callable[[], float] | None = None,
+    sleep_fn: Callable[[float], None] | None = None,
+    timer_factory: (
+        Callable[[float, Callable[[], None]], CancellableTimer] | None
+    ) = None,
 ) -> dict[str, Any]:
-  """Runs real-time Step 2A Main Image Upscaling Pilot and caches reusable outputs."""
+  """Runs Step 2A Main Image Upscaling Pilot and caches reusable outputs.
+
+  Args:
+    items: Probed catalog items to filter for upscale candidates.
+    store: Backing GCS run store for pilot previews and finalized outputs.
+    vertex_client: Initialized google-genai client (ignored for Lanczos).
+    model_name: Upscale model identifier (`lanczos` or Gemini image model).
+    target_w: Output image width in pixels.
+    target_h: Output image height in pixels.
+    fit_mode: Aspect fitting mode (`pad` or `crop`).
+    pilot_count: Maximum number of SKUs to process in the pilot.
+    check_dns: Whether to validate resolved public IP addresses (SSRF guard).
+    progress_cb: Optional callback receiving progress event dicts (`phase`,
+      `message`, `current`, `total`, `percent`, `current_item`); passing None
+      disables progress events.
+    on_result_cb: Optional callback invoked with each SKU result dictionary as
+      it completes; passing None skips per-item notifications.
+    pilot_write_throttle_sec: Minimum GCS write interval for incremental
+      `state/pilot_upscale.json` persistence.
+    clock: Optional monotonic clock callable for deterministic throttling;
+      passing None defaults to `time.monotonic`.
+    sleep_fn: Optional sleep callable used before terminal flush; passing None
+      defaults to `time.sleep`.
+    timer_factory: Optional factory returning a `CancellableTimer` for
+      trailing-edge flushes; passing None defaults to daemon `threading.Timer`.
+
+  Returns:
+    Final pilot upscale summary dictionary persisted to GCS.
+  """
   candidates = [it for it in items if it.needs_upscale]
   selected = candidates[: max(1, int(pilot_count))] if candidates else []
   if not selected:
+    if progress_cb is not None:
+      progress_cb({
+          "phase": "pilot_upscale",
+          "message": "No main images require upscaling.",
+          "current": 0,
+          "total": 0,
+          "percent": 100,
+      })
     return {
         "step": "upscale",
         "model": model_name,
@@ -391,222 +462,113 @@ def run_upscale_pilot(
   reusable_records: list[dict[str, Any]] = []
   results: list[dict[str, Any]] = []
   wall_t0 = time.perf_counter()
+  total = len(selected)
+  pilot_writer = ThrottledJsonWriter(
+      store,
+      "state/pilot_upscale.json",
+      min_interval_sec=pilot_write_throttle_sec,
+      clock=clock,
+      sleep_fn=sleep_fn,
+      timer_factory=timer_factory,
+  )
 
-  for item in selected:
-    sid = safe_filename_id(item.id)
-    try:
-      src_im = download_pil_rgb(item.image_link, sess, check_dns=check_dns)
-      src_rel = f"src/{sid}_orig.jpg"
-      store.save_pilot_jpeg(_encode_jpeg_bytes(src_im, quality=88), src_rel)
-    except Exception as exc:
-      results.append({
-          "id": item.id,
-          "title": item.title,
-          "model": model_name,
-          "status": "error",
-          "error": f"Source download failed: {str(exc)[:180]}",
-      })
-      continue
-
-    try:
-      t0 = time.perf_counter()
-      if model_name == MODEL_LANCZOS:
-        final_im = fit_to_target(src_im, target_w, target_h, fit_mode)
-        in_tok, out_tok, usd = 0, 0, 0.0
-        api_sec = time.perf_counter() - t0
-      else:
-        raw_im, in_tok, out_tok, usd = call_gemini_image_online(
-            vertex_client,
-            model_name,
-            src_im,
-            UPSCALE_PROMPT,
-            target_w,
-            target_h,
-            pacer=pacer,
-        )
-        api_sec = pacer.last_api_s or (time.perf_counter() - t0)
-        final_im = fit_to_target(raw_im, target_w, target_h, fit_mode)
-
-      jpeg_bytes = _encode_jpeg_bytes(final_im, quality=92)
-      pilot_rel = f"step4_upscale/{sid}_{model_name}.jpg"
-      store.save_pilot_jpeg(jpeg_bytes, pilot_rel)
-      final_rel = f"main_upscaled/{sid}_{target_w}x{target_h}.jpg"
-      gcs_uri = store.save_final_jpeg(jpeg_bytes, final_rel)
-
-      total_cost += usd
-      total_in_tok += in_tok
-      total_out_tok += out_tok
-
-      reusable_records.append({
-          "task_key": f"{item.id}::main_upscale",
-          "id": item.id,
-          "title": item.title,
-          "step": "step4_main_upscale",
-          "slot_index": 1,
-          "model": model_name,
-          "status": "ok",
-          "source": "pilot",
-          "target_w": target_w,
-          "target_h": target_h,
-          "fit_mode": fit_mode,
-          "in_tokens": in_tok,
-          "out_tokens": out_tok,
-          "cost_usd": round(usd, 6),
-          "gcs_path": gcs_uri,
-          "rel_subpath": final_rel,
-      })
-      results.append({
-          "id": item.id,
-          "title": item.title,
-          "model": model_name,
-          "status": "ok",
-          "src_dims": [src_im.width, src_im.height],
-          "out_dims": [final_im.width, final_im.height],
-          "api_sec": round(api_sec, 2),
-          "in_tokens": in_tok,
-          "out_tokens": out_tok,
-          "cost_usd": round(usd, 6),
-          "src_artifact_path": f"pilot_qa/{src_rel}",
-          "out_artifact_path": f"pilot_qa/{pilot_rel}",
-          "gcs_path": gcs_uri,
-      })
-    except Exception as exc:
-      results.append({
-          "id": item.id,
-          "title": item.title,
-          "model": model_name,
-          "status": "error",
-          "src_dims": [src_im.width, src_im.height],
-          "src_artifact_path": f"pilot_qa/{src_rel}",
-          "error": str(exc)[:220],
-      })
-
-  if reusable_records:
-    store.upsert_results_jsonl("step4_upscale", reusable_records)
-
-  payload = {
-      "step": "upscale",
-      "model": model_name,
-      "target_w": target_w,
-      "target_h": target_h,
-      "fit_mode": fit_mode,
-      "count": len(results),
-      "ok_count": len(reusable_records),
-      "wall_sec": round(time.perf_counter() - wall_t0, 2),
-      "in_tokens": total_in_tok,
-      "out_tokens": total_out_tok,
-      "total_cost_usd": round(total_cost, 6),
-      "results": results,
-  }
-  store.write_json("state/pilot_upscale.json", payload)
-  return payload
-
-
-def run_generation_pilot(
-    items: list[CatalogItem],
-    store: GcsRunStore,
-    vertex_client: Any,
-    model_name: str,
-    target_w: int,
-    target_h: int,
-    fit_mode: str = "pad",
-    pilot_count: int = 10,
-    check_dns: bool = True,
-) -> dict[str, Any]:
-  """Runs real-time Step 3A Additional & Lifestyle Generation Pilot."""
-  candidates = [
-      it
-      for it in items
-      if it.src_dims is not None
-      and (it.missing_add_count > 0 or it.needs_lifestyle)
-  ]
-  selected = candidates[: max(1, int(pilot_count))] if candidates else []
-  if not selected:
+  def _build_payload(in_progress: bool) -> dict[str, Any]:
     return {
-        "step": "generate",
+        "step": "upscale",
         "model": model_name,
-        "count": 0,
-        "total_cost_usd": 0.0,
-        "results": [],
-        "message": "No additional or lifestyle images needed.",
+        "target_w": target_w,
+        "target_h": target_h,
+        "fit_mode": fit_mode,
+        "count": len(results),
+        "total_planned": total,
+        "ok_count": len(reusable_records),
+        "in_progress": in_progress,
+        "wall_sec": round(time.perf_counter() - wall_t0, 2),
+        "in_tokens": total_in_tok,
+        "out_tokens": total_out_tok,
+        "total_cost_usd": round(total_cost, 6),
+        "results": list(results),
     }
 
-  sess = make_http_session(pool_size=16)
-  pacer = RatePacer(30)
-  total_cost = 0.0
-  total_in_tok = 0
-  total_out_tok = 0
-  reusable_records: list[dict[str, Any]] = []
-  results: list[dict[str, Any]] = []
-  wall_t0 = time.perf_counter()
+  pilot_writer.write(_build_payload(in_progress=True), terminal=False)
+  completed_normally = False
+  try:
+    for idx, item in enumerate(selected, start=1):
+      sid = safe_filename_id(item.id)
+      short_title = _short_title(item.title)
+      item_meta = {
+          "sku_id": item.id,
+          "title": short_title,
+          "asset_label": "Main image",
+      }
+      if progress_cb is not None:
+        if short_title:
+          msg = f"Upscaling {idx}/{total}: SKU {item.id} — {short_title}"
+        else:
+          msg = f"Upscaling {idx}/{total}: SKU {item.id}"
+        progress_cb({
+            "phase": "pilot_upscale",
+            "message": msg,
+            "current": idx,
+            "total": total,
+            "percent": int(((idx - 1) / total) * 100),
+            "current_item": item_meta,
+        })
 
-  for item in selected:
-    sid = safe_filename_id(item.id)
-    try:
-      src_im = download_pil_rgb(item.image_link, sess, check_dns=check_dns)
-      src_rel = f"src/{sid}_orig.jpg"
-      store.save_pilot_jpeg(_encode_jpeg_bytes(src_im, quality=88), src_rel)
-    except Exception as exc:
-      results.append({
-          "id": item.id,
-          "title": item.title,
-          "prompt_profile": item.prompt_profile,
-          "gpc_resolved": item.gpc_resolved,
-          "status": "error",
-          "error": f"Source download failed: {str(exc)[:180]}",
-          "assets": [],
-      })
-      continue
+      try:
+        src_im = download_pil_rgb(item.image_link, sess, check_dns=check_dns)
+        src_rel = f"src/{sid}_orig.jpg"
+        store.save_pilot_jpeg(_encode_jpeg_bytes(src_im, quality=88), src_rel)
+      except Exception as exc:
+        err_entry = {
+            "id": item.id,
+            "title": item.title,
+            "model": model_name,
+            "status": "error",
+            "error": f"Source download failed: {str(exc)[:180]}",
+        }
+        results.append(err_entry)
+        pilot_writer.write(
+            _build_payload(in_progress=(idx < total)), terminal=False
+        )
+        if on_result_cb is not None:
+          on_result_cb(err_entry)
+        if progress_cb is not None:
+          progress_cb({
+              "phase": "pilot_upscale",
+              "message": (
+                  f"Completed {idx}/{total}: SKU {item.id} (source error)"
+              ),
+              "current": idx,
+              "total": total,
+              "percent": int((idx / total) * 100),
+              "current_item": item_meta,
+          })
+        continue
 
-    sku_entry: dict[str, Any] = {
-        "id": item.id,
-        "title": item.title,
-        "model": model_name,
-        "prompt_profile": item.prompt_profile,
-        "profile_label": get_profile_label(item.prompt_profile),
-        "gpc_resolved": item.gpc_resolved,
-        "src_dims": [src_im.width, src_im.height],
-        "src_artifact_path": f"pilot_qa/{src_rel}",
-        "assets": [],
-    }
-
-    jobs_to_run: list[tuple[str, str, str, str, str, int]] = []
-    if item.needs_lifestyle:
-      jobs_to_run.append((
-          "lifestyle",
-          f"{item.id}::lifestyle",
-          "step5_lifestyle",
-          build_lifestyle_prompt(item),
-          f"lifestyle/{sid}_lifestyle_{target_w}x{target_h}.jpg",
-          1,
-      ))
-    if item.missing_add_count > 0:
-      jobs_to_run.append((
-          "additional_1",
-          f"{item.id}::additional_1",
-          "step5_additional",
-          build_additional_prompt(item, 0),
-          f"additional/{sid}_additional_1_{target_w}x{target_h}.jpg",
-          1,
-      ))
-
-    for asset_kind, tkey, step_name, prompt, final_rel, slot_idx in jobs_to_run:
       try:
         t0 = time.perf_counter()
-        raw_im, in_tok, out_tok, usd = call_gemini_image_online(
-            vertex_client,
-            model_name,
-            src_im,
-            prompt,
-            target_w,
-            target_h,
-            pacer=pacer,
-        )
-        api_sec = pacer.last_api_s or (time.perf_counter() - t0)
-        final_im = fit_to_target(raw_im, target_w, target_h, fit_mode)
+        if model_name == MODEL_LANCZOS:
+          final_im = fit_to_target(src_im, target_w, target_h, fit_mode)
+          in_tok, out_tok, usd = 0, 0, 0.0
+          api_sec = time.perf_counter() - t0
+        else:
+          raw_im, in_tok, out_tok, usd = call_gemini_image_online(
+              vertex_client,
+              model_name,
+              src_im,
+              UPSCALE_PROMPT,
+              target_w,
+              target_h,
+              pacer=pacer,
+          )
+          api_sec = pacer.last_api_s or (time.perf_counter() - t0)
+          final_im = fit_to_target(raw_im, target_w, target_h, fit_mode)
+
         jpeg_bytes = _encode_jpeg_bytes(final_im, quality=92)
-        pilot_rel = f"step5_generate/{sid}_{model_name}_{asset_kind}.jpg"
+        pilot_rel = f"step4_upscale/{sid}_{model_name}.jpg"
         store.save_pilot_jpeg(jpeg_bytes, pilot_rel)
+        final_rel = f"main_upscaled/{sid}_{target_w}x{target_h}.jpg"
         gcs_uri = store.save_final_jpeg(jpeg_bytes, final_rel)
 
         total_cost += usd
@@ -614,11 +576,11 @@ def run_generation_pilot(
         total_out_tok += out_tok
 
         reusable_records.append({
-            "task_key": tkey,
+            "task_key": f"{item.id}::main_upscale",
             "id": item.id,
             "title": item.title,
-            "step": step_name,
-            "slot_index": slot_idx,
+            "step": "step4_main_upscale",
+            "slot_index": 1,
             "model": model_name,
             "status": "ok",
             "source": "pilot",
@@ -631,45 +593,395 @@ def run_generation_pilot(
             "gcs_path": gcs_uri,
             "rel_subpath": final_rel,
         })
-        sku_entry["assets"].append({
-            "asset_type": asset_kind,
+        ok_entry = {
+            "id": item.id,
+            "title": item.title,
+            "model": model_name,
             "status": "ok",
+            "src_dims": [src_im.width, src_im.height],
             "out_dims": [final_im.width, final_im.height],
             "api_sec": round(api_sec, 2),
             "in_tokens": in_tok,
             "out_tokens": out_tok,
             "cost_usd": round(usd, 6),
+            "src_artifact_path": f"pilot_qa/{src_rel}",
             "out_artifact_path": f"pilot_qa/{pilot_rel}",
             "gcs_path": gcs_uri,
-        })
+        }
+        results.append(ok_entry)
       except Exception as exc:
-        sku_entry["assets"].append({
-            "asset_type": asset_kind,
+        err_entry = {
+            "id": item.id,
+            "title": item.title,
+            "model": model_name,
             "status": "error",
+            "src_dims": [src_im.width, src_im.height],
+            "src_artifact_path": f"pilot_qa/{src_rel}",
             "error": str(exc)[:220],
+        }
+        results.append(err_entry)
+
+      pilot_writer.write(
+          _build_payload(in_progress=(idx < total)), terminal=False
+      )
+      if on_result_cb is not None:
+        on_result_cb(results[-1])
+      if progress_cb is not None:
+        if short_title:
+          done_msg = f"Upscaled {idx}/{total}: SKU {item.id} — {short_title}"
+        else:
+          done_msg = f"Upscaled {idx}/{total}: SKU {item.id}"
+        progress_cb({
+            "phase": "pilot_upscale",
+            "message": done_msg,
+            "current": idx,
+            "total": total,
+            "percent": int((idx / total) * 100),
+            "current_item": item_meta,
         })
 
-    results.append(sku_entry)
+    if reusable_records:
+      store.upsert_results_jsonl("step4_upscale", reusable_records)
 
-  if reusable_records:
-    store.upsert_results_jsonl("step5_generate", reusable_records)
+    payload = _build_payload(in_progress=False)
+    pilot_writer.write(payload, terminal=True)
+    completed_normally = True
+    return payload
+  finally:
+    if not completed_normally:
+      try:
+        pilot_writer.write(_build_payload(in_progress=False), terminal=True)
+      except Exception:
+        logger.exception("Failed flushing terminal upscale pilot state")
 
-  payload = {
-      "step": "generate",
-      "model": model_name,
-      "target_w": target_w,
-      "target_h": target_h,
-      "fit_mode": fit_mode,
-      "count": len(results),
-      "ok_assets": len(reusable_records),
-      "wall_sec": round(time.perf_counter() - wall_t0, 2),
-      "in_tokens": total_in_tok,
-      "out_tokens": total_out_tok,
-      "total_cost_usd": round(total_cost, 6),
-      "results": results,
-  }
-  store.write_json("state/pilot_generate.json", payload)
-  return payload
+
+def run_generation_pilot(
+    items: list[CatalogItem],
+    store: GcsRunStore,
+    vertex_client: Any,
+    model_name: str,
+    target_w: int,
+    target_h: int,
+    fit_mode: str = "pad",
+    pilot_count: int = 10,
+    check_dns: bool = True,
+    progress_cb: Callable[[dict[str, Any]], None] | None = None,
+    on_result_cb: Callable[[dict[str, Any]], None] | None = None,
+    pilot_write_throttle_sec: float = 1.2,
+    clock: Callable[[], float] | None = None,
+    sleep_fn: Callable[[float], None] | None = None,
+    timer_factory: (
+        Callable[[float, Callable[[], None]], CancellableTimer] | None
+    ) = None,
+) -> dict[str, Any]:
+  """Runs real-time Step 3A Additional & Lifestyle Generation Pilot.
+
+  Args:
+    items: Probed catalog items to filter for generation candidates.
+    store: Backing GCS run store for pilot previews and finalized outputs.
+    vertex_client: Initialized google-genai client.
+    model_name: Gemini image generation model identifier.
+    target_w: Output image width in pixels.
+    target_h: Output image height in pixels.
+    fit_mode: Aspect fitting mode (`pad` or `crop`).
+    pilot_count: Maximum number of SKUs to process in the pilot.
+    check_dns: Whether to validate resolved public IP addresses (SSRF guard).
+    progress_cb: Optional callback receiving progress event dicts (`phase`,
+      `message`, `current`, `total`, `percent`, `current_item`); passing None
+      disables progress events.
+    on_result_cb: Optional callback invoked with each SKU entry after an asset
+      completes; passing None skips per-item notifications.
+    pilot_write_throttle_sec: Minimum GCS write interval for incremental
+      `state/pilot_generate.json` persistence.
+    clock: Optional monotonic clock callable for deterministic throttling;
+      passing None defaults to `time.monotonic`.
+    sleep_fn: Optional sleep callable used before terminal flush; passing None
+      defaults to `time.sleep`.
+    timer_factory: Optional factory returning a `CancellableTimer` for
+      trailing-edge flushes; passing None defaults to daemon `threading.Timer`.
+
+  Returns:
+    Final pilot generation summary dictionary persisted to GCS.
+  """
+  candidates = [
+      it
+      for it in items
+      if it.src_dims is not None
+      and (it.missing_add_count > 0 or it.needs_lifestyle)
+  ]
+  selected = candidates[: max(1, int(pilot_count))] if candidates else []
+  if not selected:
+    if progress_cb is not None:
+      progress_cb({
+          "phase": "pilot_generate",
+          "message": "No additional or lifestyle images needed.",
+          "current": 0,
+          "total": 0,
+          "percent": 100,
+      })
+    return {
+        "step": "generate",
+        "model": model_name,
+        "count": 0,
+        "total_cost_usd": 0.0,
+        "results": [],
+        "message": "No additional or lifestyle images needed.",
+    }
+
+  planned: list[tuple[CatalogItem, list[_PlannedPilotAsset]]] = []
+  for item in selected:
+    sid = safe_filename_id(item.id)
+    jobs_to_run: list[_PlannedPilotAsset] = []
+    if item.needs_lifestyle:
+      jobs_to_run.append(
+          _PlannedPilotAsset(
+              asset_kind="lifestyle",
+              task_key=f"{item.id}::lifestyle",
+              step_name="step5_lifestyle",
+              prompt=build_lifestyle_prompt(item),
+              final_rel=f"lifestyle/{sid}_lifestyle_{target_w}x{target_h}.jpg",
+              slot_idx=1,
+              asset_label="Lifestyle scene",
+          )
+      )
+    if item.missing_add_count > 0:
+      jobs_to_run.append(
+          _PlannedPilotAsset(
+              asset_kind="additional_1",
+              task_key=f"{item.id}::additional_1",
+              step_name="step5_additional",
+              prompt=build_additional_prompt(item, 0),
+              final_rel=(
+                  f"additional/{sid}_additional_1_{target_w}x{target_h}.jpg"
+              ),
+              slot_idx=1,
+              asset_label="Additional studio 1",
+          )
+      )
+    planned.append((item, jobs_to_run))
+
+  total_tasks = max(1, sum(len(jobs) for _, jobs in planned))
+
+  sess = make_http_session(pool_size=16)
+  pacer = RatePacer(30)
+  total_cost = 0.0
+  total_in_tok = 0
+  total_out_tok = 0
+  reusable_records: list[dict[str, Any]] = []
+  results: list[dict[str, Any]] = []
+  wall_t0 = time.perf_counter()
+  task_idx = 0
+  pilot_writer = ThrottledJsonWriter(
+      store,
+      "state/pilot_generate.json",
+      min_interval_sec=pilot_write_throttle_sec,
+      clock=clock,
+      sleep_fn=sleep_fn,
+      timer_factory=timer_factory,
+  )
+
+  def _build_payload(in_progress: bool) -> dict[str, Any]:
+    return {
+        "step": "generate",
+        "model": model_name,
+        "target_w": target_w,
+        "target_h": target_h,
+        "fit_mode": fit_mode,
+        "count": len(results),
+        "total_planned_tasks": total_tasks,
+        "ok_assets": len(reusable_records),
+        "in_progress": in_progress,
+        "wall_sec": round(time.perf_counter() - wall_t0, 2),
+        "in_tokens": total_in_tok,
+        "out_tokens": total_out_tok,
+        "total_cost_usd": round(total_cost, 6),
+        "results": list(results),
+    }
+
+  pilot_writer.write(_build_payload(in_progress=True), terminal=False)
+  completed_normally = False
+  try:
+    for item, jobs_to_run in planned:
+      sid = safe_filename_id(item.id)
+      short_title = _short_title(item.title)
+      try:
+        src_im = download_pil_rgb(item.image_link, sess, check_dns=check_dns)
+        src_rel = f"src/{sid}_orig.jpg"
+        store.save_pilot_jpeg(_encode_jpeg_bytes(src_im, quality=88), src_rel)
+      except Exception as exc:
+        task_idx += len(jobs_to_run)
+        err_entry = {
+            "id": item.id,
+            "title": item.title,
+            "prompt_profile": item.prompt_profile,
+            "gpc_resolved": item.gpc_resolved,
+            "status": "error",
+            "error": f"Source download failed: {str(exc)[:180]}",
+            "assets": [],
+        }
+        results.append(err_entry)
+        pilot_writer.write(
+            _build_payload(in_progress=(task_idx < total_tasks)), terminal=False
+        )
+        if on_result_cb is not None:
+          on_result_cb(err_entry)
+        if progress_cb is not None:
+          progress_cb({
+              "phase": "pilot_generate",
+              "message": (
+                  f"Skipped SKU {item.id} ({task_idx}/{total_tasks}): source"
+                  " download failed"
+              ),
+              "current": task_idx,
+              "total": total_tasks,
+              "percent": int((task_idx / total_tasks) * 100),
+              "current_item": {
+                  "sku_id": item.id,
+                  "title": short_title,
+                  "asset_label": "Source image",
+              },
+          })
+        continue
+
+      sku_entry: dict[str, Any] = {
+          "id": item.id,
+          "title": item.title,
+          "model": model_name,
+          "prompt_profile": item.prompt_profile,
+          "profile_label": get_profile_label(item.prompt_profile),
+          "gpc_resolved": item.gpc_resolved,
+          "src_dims": [src_im.width, src_im.height],
+          "src_artifact_path": f"pilot_qa/{src_rel}",
+          "assets": [],
+      }
+      results.append(sku_entry)
+
+      for planned_asset in jobs_to_run:
+        task_idx += 1
+        item_meta = {
+            "sku_id": item.id,
+            "title": short_title,
+            "asset_label": planned_asset.asset_label,
+        }
+        if progress_cb is not None:
+          if short_title:
+            msg = (
+                f"Generating {task_idx}/{total_tasks}: SKU {item.id} —"
+                f" {planned_asset.asset_label} ({short_title})"
+            )
+          else:
+            msg = (
+                f"Generating {task_idx}/{total_tasks}: SKU {item.id} —"
+                f" {planned_asset.asset_label}"
+            )
+          progress_cb({
+              "phase": "pilot_generate",
+              "message": msg,
+              "current": task_idx,
+              "total": total_tasks,
+              "percent": int(((task_idx - 1) / total_tasks) * 100),
+              "current_item": item_meta,
+          })
+
+        try:
+          t0 = time.perf_counter()
+          raw_im, in_tok, out_tok, usd = call_gemini_image_online(
+              vertex_client,
+              model_name,
+              src_im,
+              planned_asset.prompt,
+              target_w,
+              target_h,
+              pacer=pacer,
+          )
+          api_sec = pacer.last_api_s or (time.perf_counter() - t0)
+          final_im = fit_to_target(raw_im, target_w, target_h, fit_mode)
+          jpeg_bytes = _encode_jpeg_bytes(final_im, quality=92)
+          pilot_rel = (
+              f"step5_generate/{sid}_{model_name}_"
+              f"{planned_asset.asset_kind}.jpg"
+          )
+          store.save_pilot_jpeg(jpeg_bytes, pilot_rel)
+          gcs_uri = store.save_final_jpeg(jpeg_bytes, planned_asset.final_rel)
+
+          total_cost += usd
+          total_in_tok += in_tok
+          total_out_tok += out_tok
+
+          reusable_records.append({
+              "task_key": planned_asset.task_key,
+              "id": item.id,
+              "title": item.title,
+              "step": planned_asset.step_name,
+              "slot_index": planned_asset.slot_idx,
+              "model": model_name,
+              "status": "ok",
+              "source": "pilot",
+              "target_w": target_w,
+              "target_h": target_h,
+              "fit_mode": fit_mode,
+              "in_tokens": in_tok,
+              "out_tokens": out_tok,
+              "cost_usd": round(usd, 6),
+              "gcs_path": gcs_uri,
+              "rel_subpath": planned_asset.final_rel,
+          })
+          sku_entry["assets"].append({
+              "asset_type": planned_asset.asset_kind,
+              "status": "ok",
+              "out_dims": [final_im.width, final_im.height],
+              "api_sec": round(api_sec, 2),
+              "in_tokens": in_tok,
+              "out_tokens": out_tok,
+              "cost_usd": round(usd, 6),
+              "out_artifact_path": f"pilot_qa/{pilot_rel}",
+              "gcs_path": gcs_uri,
+          })
+        except Exception as exc:
+          sku_entry["assets"].append({
+              "asset_type": planned_asset.asset_kind,
+              "status": "error",
+              "error": str(exc)[:220],
+          })
+
+        pilot_writer.write(
+            _build_payload(in_progress=(task_idx < total_tasks)), terminal=False
+        )
+        if on_result_cb is not None:
+          on_result_cb(sku_entry)
+        if progress_cb is not None:
+          if short_title:
+            done_msg = (
+                f"Generated {task_idx}/{total_tasks}: SKU {item.id} —"
+                f" {planned_asset.asset_label} ({short_title})"
+            )
+          else:
+            done_msg = (
+                f"Generated {task_idx}/{total_tasks}: SKU {item.id} —"
+                f" {planned_asset.asset_label}"
+            )
+          progress_cb({
+              "phase": "pilot_generate",
+              "message": done_msg,
+              "current": task_idx,
+              "total": total_tasks,
+              "percent": int((task_idx / total_tasks) * 100),
+              "current_item": item_meta,
+          })
+
+    if reusable_records:
+      store.upsert_results_jsonl("step5_generate", reusable_records)
+
+    payload = _build_payload(in_progress=False)
+    pilot_writer.write(payload, terminal=True)
+    completed_normally = True
+    return payload
+  finally:
+    if not completed_normally:
+      try:
+        pilot_writer.write(_build_payload(in_progress=False), terminal=True)
+      except Exception:
+        logger.exception("Failed flushing terminal generation pilot state")
 
 
 def build_upscale_task_specs(
@@ -761,8 +1073,27 @@ def run_lanczos_batch(
     retry_failed_only: bool = False,
     max_workers: int = 32,
     check_dns: bool = True,
+    progress_cb: Callable[[dict[str, Any]], None] | None = None,
 ) -> dict[str, Any]:
-  """Runs $0.00 Pillow Lanczos resizing concurrently and saves results to GCS."""
+  """Runs $0.00 Pillow Lanczos resizing concurrently and saves results to GCS.
+
+  Args:
+    task_specs: Main image upscaling task specifications.
+    store: Backing GCS run store.
+    target_w: Target width in pixels.
+    target_h: Target height in pixels.
+    fit_mode: Aspect fitting mode (`pad` or `crop`).
+    force_resubmit: When True (and not `retry_failed_only`), reprocesses all
+      tasks instead of reusing prior successes.
+    retry_failed_only: When True, skips previously succeeded task keys.
+    max_workers: Maximum concurrent worker threads.
+    check_dns: Whether to validate resolved public IP addresses (SSRF guard).
+    progress_cb: Optional callback receiving progress event dicts (`phase`,
+      `message`, `current`, `total`); passing None disables progress events.
+
+  Returns:
+    Summary dictionary with reused, succeeded, error counts, and elapsed time.
+  """
   reusable = (
       set()
       if (force_resubmit and not retry_failed_only)
@@ -772,6 +1103,17 @@ def run_lanczos_batch(
   )
   todo = [t for t in task_specs if t["task_key"] not in reusable]
   if not todo:
+    if progress_cb is not None:
+      progress_cb({
+          "phase": "lanczos_upscaling",
+          "message": (
+              f"All main images already upscaled ({len(task_specs)} reused)."
+          ),
+          "current": len(task_specs),
+          "total": len(task_specs),
+          "percent": 100,
+          "force": True,
+      })
     return {
         "mode": MODEL_LANCZOS,
         "status": "complete",
@@ -786,6 +1128,18 @@ def run_lanczos_batch(
   sess = make_http_session(pool_size=max_workers + 8)
   records: list[dict[str, Any]] = []
   lock = threading.Lock()
+  cb_lock = threading.Lock()
+  total_todo = len(todo)
+
+  if progress_cb is not None:
+    progress_cb({
+        "phase": "lanczos_upscaling",
+        "message": (
+            f"Upscaling main images with Pillow Lanczos (0/{total_todo})..."
+        ),
+        "current": 0,
+        "total": total_todo,
+    })
 
   def _resize_one(spec: dict[str, Any]) -> None:
     try:
@@ -833,6 +1187,19 @@ def run_lanczos_batch(
       }
     with lock:
       records.append(rec)
+    if progress_cb is not None:
+      with cb_lock:
+        with lock:
+          done = len(records)
+        progress_cb({
+            "phase": "lanczos_upscaling",
+            "message": (
+                "Upscaling main images with Pillow Lanczos"
+                f" ({done}/{total_todo})..."
+            ),
+            "current": done,
+            "total": total_todo,
+        })
 
   with cf.ThreadPoolExecutor(max_workers=max_workers) as executor:
     list(executor.map(_resize_one, todo))
@@ -863,6 +1230,8 @@ def build_and_submit_vertex_batch(
     force_resubmit: bool = False,
     retry_failed_only: bool = False,
     check_dns: bool = True,
+    progress_cb: Callable[[dict[str, Any]], None] | None = None,
+    project_id: str = "",
 ) -> dict[str, Any]:
   """Stages inputs, deduplicates requests, shards JSONL <=150k, and submits.
 
@@ -874,7 +1243,35 @@ def build_and_submit_vertex_batch(
       results/<step_tag>_results.jsonl and submits a new Vertex AI Batch job
       strictly for missing or previously failed task keys (avoiding re-billing).
     - force_resubmit=True: clears reusable skip filter and submits all tasks.
+
+  Args:
+    step_tag: Pipeline step identifier (`step4_upscale` or `step5_generate`).
+    model_name: Vertex AI Gemini image model identifier.
+    task_specs: Task specifications generated for the batch step.
+    vertex_client: Initialized google-genai client.
+    store: Backing GCS run store.
+    target_w: Target width in pixels.
+    target_h: Target height in pixels.
+    fit_mode: Aspect fitting mode (`pad` or `crop`).
+    force_resubmit: Whether to ignore reusable results and resubmit all tasks.
+    retry_failed_only: Whether to submit only missing or failed task keys.
+    check_dns: Whether to validate resolved public IP addresses (SSRF guard).
+    progress_cb: Optional callback receiving progress event dicts (`phase`,
+      `message`, `current`, `total`); passing None disables progress events.
+    project_id: Optional GCP project ID used to build Cloud Console links.
+
+  Returns:
+    Batch submission summary dictionary including persisted GCS state metadata.
   """
+  if progress_cb is not None:
+    progress_cb({
+        "phase": "starting",
+        "message": "Preparing batch tasks...",
+        "current": 0,
+        "total": 0,
+        "force": True,
+    })
+
   state_rel = f"state/{step_tag}_batch_state.json"
   existing_state = store.read_json(state_rel)
 
@@ -910,7 +1307,9 @@ def build_and_submit_vertex_batch(
     }
 
   url_to_gcs, failed_staging = store.stage_unique_sources(
-      [t["image_link"] for t in remaining_specs], check_dns=check_dns
+      [t["image_link"] for t in remaining_specs],
+      check_dns=check_dns,
+      progress_cb=progress_cb,
   )
   aspect = closest_aspect_ratio(target_w, target_h)
   img_size = pick_vertex_image_size(target_w, target_h, model_name)
@@ -958,14 +1357,33 @@ def build_and_submit_vertex_batch(
       else []
   )
   shard_offset = len(prior_jobs)
+  total_shards = max(
+      1,
+      (len(req_items) + MAX_REQUESTS_PER_BATCH_SHARD - 1)
+      // MAX_REQUESTS_PER_BATCH_SHARD,
+  )
 
-  for shard_idx in range(0, len(req_items), MAX_REQUESTS_PER_BATCH_SHARD):
-    shard_num = shard_offset + (shard_idx // MAX_REQUESTS_PER_BATCH_SHARD) + 1
+  for local_idx, shard_idx in enumerate(
+      range(0, len(req_items), MAX_REQUESTS_PER_BATCH_SHARD), start=1
+  ):
+    shard_num = shard_offset + local_idx
     chunk = req_items[shard_idx : shard_idx + MAX_REQUESTS_PER_BATCH_SHARD]
     in_rel = f"jobs/{step_tag}_{ts}/input_shard_{shard_num:03d}.jsonl"
     out_prefix_uri = store.gcs_uri(
         f"jobs/{step_tag}_{ts}/output_shard_{shard_num:03d}"
     )
+
+    if progress_cb is not None:
+      progress_cb({
+          "phase": "building_jsonl",
+          "message": (
+              "Building & uploading Vertex AI JSONL shard"
+              f" ({local_idx}/{total_shards})..."
+          ),
+          "current": local_idx,
+          "total": total_shards,
+          "force": True,
+      })
 
     lines: list[str] = []
     for _, entry in chunk:
@@ -1000,6 +1418,19 @@ def build_and_submit_vertex_batch(
         content_type="application/jsonl",
     )
     disp_name = f"photosyn_{step_tag}_{ts}_p{shard_num:02d}"
+
+    if progress_cb is not None:
+      progress_cb({
+          "phase": "submitting_batch",
+          "message": (
+              "Submitting Vertex AI Batch job"
+              f" (shard {local_idx}/{total_shards})..."
+          ),
+          "current": local_idx,
+          "total": total_shards,
+          "force": True,
+      })
+
     batch_job = vertex_client.batches.create(
         model=model_name,
         src={"gcs_uri": [in_gcs_uri], "format": "jsonl"},
@@ -1011,10 +1442,17 @@ def build_and_submit_vertex_batch(
     job_state = str(getattr(batch_job.state, "value", batch_job.state)).rsplit(
         ".", 1
     )[-1]
+    create_time_iso = (
+        to_iso_utc(getattr(batch_job, "create_time", None)) or utc_now_iso()
+    )
+    console_url = build_vertex_batch_console_url(
+        batch_job.name, project_id=project_id
+    )
     new_jobs_meta.append({
         "shard": shard_num,
         "job_name": batch_job.name,
         "display_name": disp_name,
+        "console_url": console_url,
         "input_gcs_uri": in_gcs_uri,
         "dest_gcs_uri": out_prefix_uri,
         "manifest_rel": manifest_rel,
@@ -1024,6 +1462,7 @@ def build_and_submit_vertex_batch(
         "fit_mode": fit_mode,
         "request_count": len(chunk),
         "last_state": job_state,
+        "create_time": create_time_iso,
         "processed": False,
         "is_retry": retry_failed_only,
     })

@@ -426,6 +426,11 @@ def build_vertex_batch_list_console_url(project_id: str) -> str:
   )
 
 
+def utc_now_iso() -> str:
+  """Returns the current UTC timestamp as an ISO-8601 string."""
+  return datetime.datetime.now(datetime.timezone.utc).isoformat()
+
+
 def to_iso_utc(value: Any) -> str | None:
   """Normalizes a datetime or ISO string into an ISO-8601 UTC string.
 

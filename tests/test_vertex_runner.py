@@ -28,6 +28,8 @@ from photosynthesis.vertex_runner import build_generation_task_specs
 from photosynthesis.vertex_runner import build_upscale_task_specs
 from photosynthesis.vertex_runner import compute_catalog_gaps
 from photosynthesis.vertex_runner import preflight_check_models
+from photosynthesis.vertex_runner import run_generation_pilot
+from photosynthesis.vertex_runner import run_lanczos_batch
 from photosynthesis.vertex_runner import run_upscale_pilot
 from PIL import Image
 import pytest
@@ -43,7 +45,9 @@ class FakeBlob:
   def exists(self) -> bool:
     return self.name in self._store
 
-  def upload_from_string(self, data, content_type: str = "") -> None:
+  def upload_from_string(
+      self, data: str | bytes, content_type: str = ""
+  ) -> None:
     del content_type
     self._store[self.name] = (
         data.encode("utf-8") if isinstance(data, str) else bytes(data)
@@ -74,7 +78,9 @@ class FakeBucket:
         if k.startswith(prefix)
     ]
 
-  def get_iam_policy(self, requested_policy_version: int = 3):
+  def get_iam_policy(
+      self, requested_policy_version: int = 3
+  ) -> SimpleNamespace:
     del requested_policy_version
     return SimpleNamespace(bindings=self.iam_bindings)
 
@@ -335,3 +341,304 @@ def test_build_generation_task_specs_reuses_lifestyle_slot():
   assert keys == ["SKU1::lifestyle", "SKU1::additional_1", "SKU1::additional_2"]
   # Verify JSONL serialization shape is clean.
   assert json.dumps(specs)
+
+
+def test_pilot_upscale_emits_progress_and_persists_incrementally(monkeypatch):
+  """Verifies pilot upscaling emits per-SKU progress and incremental JSON."""
+  bucket = FakeBucket("stage-bkt")
+  store = GcsRunStore(bucket=bucket, prefix="runs/r-pilot-up")
+  client = FakeVertexClient()
+  dummy_img = Image.new("RGB", (500, 500), (245, 245, 245))
+  monkeypatch.setattr(
+      "photosynthesis.vertex_runner.download_pil_rgb",
+      lambda url, sess, check_dns=True: dummy_img,
+  )
+
+  items = [
+      CatalogItem(
+          id="SKU10",
+          title="Coffee Grinder",
+          image_link="https://cdn.example.com/10.jpg",
+          src_dims=[500, 500],
+          needs_upscale=True,
+      ),
+      CatalogItem(
+          id="SKU11",
+          title="Espresso Machine",
+          image_link="https://cdn.example.com/11.jpg",
+          src_dims=[500, 500],
+          needs_upscale=True,
+      ),
+  ]
+
+  events: list[dict[str, object]] = []
+  persisted_counts: list[int] = []
+
+  def _on_result(unused_entry: dict[str, object]) -> None:
+    del unused_entry
+    snap = store.read_json("state/pilot_upscale.json")
+    assert snap is not None
+    persisted_counts.append(len(snap["results"]))
+
+  res = run_upscale_pilot(
+      items,
+      store,
+      client,
+      model_name=MODEL_LANCZOS,
+      target_w=1500,
+      target_h=1500,
+      pilot_count=2,
+      check_dns=False,
+      progress_cb=events.append,
+      on_result_cb=_on_result,
+      pilot_write_throttle_sec=0.0,
+  )
+  assert res["ok_count"] == 2
+  assert persisted_counts == [1, 2]
+  assert any("Upscaling 1/2: SKU SKU10" in str(e["message"]) for e in events)
+  assert any("Upscaling 2/2: SKU SKU11" in str(e["message"]) for e in events)
+  first_item = events[0]["current_item"]
+  assert isinstance(first_item, dict)
+  assert first_item["sku_id"] == "SKU10"
+  assert first_item["asset_label"] == "Main image"
+
+
+def test_pilot_generate_precomputes_tasks_and_persists_incrementally(
+    monkeypatch,
+):
+  """Verifies pilot generation precomputes total tasks and persists live."""
+  bucket = FakeBucket("stage-bkt")
+  store = GcsRunStore(bucket=bucket, prefix="runs/r-pilot-gen")
+  client = FakeVertexClient()
+  dummy_img = Image.new("RGB", (800, 800), (240, 240, 240))
+  monkeypatch.setattr(
+      "photosynthesis.vertex_runner.download_pil_rgb",
+      lambda url, sess, check_dns=True: dummy_img,
+  )
+
+  items = [
+      CatalogItem(
+          id="SKU20",
+          title="Kogan 4K Smart TV",
+          image_link="https://cdn.example.com/20.jpg",
+          src_dims=[800, 800],
+          needs_lifestyle=True,
+          missing_add_count=2,
+      ),
+      CatalogItem(
+          id="SKU21",
+          title="Bar Stool",
+          image_link="https://cdn.example.com/21.jpg",
+          src_dims=[800, 800],
+          needs_lifestyle=True,
+          missing_add_count=0,
+      ),
+  ]
+
+  events: list[dict[str, object]] = []
+  asset_snapshots: list[int] = []
+
+  def _on_result(unused_sku_entry: dict[str, object]) -> None:
+    del unused_sku_entry
+    snap = store.read_json("state/pilot_generate.json")
+    assert snap is not None
+    asset_snapshots.append(
+        sum(len(entry.get("assets") or []) for entry in snap["results"])
+    )
+
+  res = run_generation_pilot(
+      items,
+      store,
+      client,
+      model_name=MODEL_FLASH_IMAGE,
+      target_w=1500,
+      target_h=1500,
+      pilot_count=2,
+      check_dns=False,
+      progress_cb=events.append,
+      on_result_cb=_on_result,
+      pilot_write_throttle_sec=0.0,
+  )
+  assert res["ok_assets"] == 3
+  assert asset_snapshots == [1, 2, 3]
+  assert all(e["total"] == 3 for e in events)
+  assert any(
+      "Generating 1/3: SKU SKU20 — Lifestyle scene" in str(e["message"])
+      for e in events
+  )
+  assert any(
+      "Generating 2/3: SKU SKU20 — Additional studio 1" in str(e["message"])
+      for e in events
+  )
+
+
+def test_vertex_batch_and_lanczos_emit_progress_phases(monkeypatch):
+  """Verifies Vertex batch submission and Lanczos emit ordered phase events."""
+  bucket = FakeBucket("stage-bkt")
+  store = GcsRunStore(bucket=bucket, prefix="runs/r-batch-prog")
+  client = FakeVertexClient()
+  dummy_img = Image.new("RGB", (600, 600), (235, 235, 235))
+  monkeypatch.setattr(
+      "photosynthesis.vertex_runner.download_pil_rgb",
+      lambda url, sess, check_dns=True: dummy_img,
+  )
+  monkeypatch.setattr(
+      "photosynthesis.gcs_store.download_pil_rgb",
+      lambda url, sess, check_dns=True: dummy_img,
+  )
+
+  items = [
+      CatalogItem(
+          id="SKU30",
+          title="Mixer",
+          image_link="https://cdn.example.com/30.jpg",
+          src_dims=[600, 600],
+          needs_upscale=True,
+      ),
+      CatalogItem(
+          id="SKU31",
+          title="Blender",
+          image_link="https://cdn.example.com/31.jpg",
+          src_dims=[600, 600],
+          needs_upscale=True,
+      ),
+  ]
+  specs = build_upscale_task_specs(items, 1500, 1500)
+
+  batch_events: list[dict[str, object]] = []
+  build_and_submit_vertex_batch(
+      step_tag="step4_upscale",
+      model_name=MODEL_FLASH_IMAGE,
+      task_specs=specs,
+      vertex_client=client,
+      store=store,
+      target_w=1500,
+      target_h=1500,
+      check_dns=False,
+      progress_cb=batch_events.append,
+  )
+  phases = [str(e["phase"]) for e in batch_events]
+  assert "starting" in phases
+  assert "staging_sources" in phases
+  assert "building_jsonl" in phases
+  assert "submitting_batch" in phases
+  assert phases.index("staging_sources") < phases.index("building_jsonl")
+  assert phases.index("building_jsonl") < phases.index("submitting_batch")
+
+  lanczos_events: list[dict[str, object]] = []
+  run_lanczos_batch(
+      specs,
+      store,
+      target_w=1500,
+      target_h=1500,
+      force_resubmit=True,
+      check_dns=False,
+      progress_cb=lanczos_events.append,
+  )
+  assert lanczos_events[0]["phase"] == "lanczos_upscaling"
+  assert lanczos_events[-1]["current"] == 2
+  assert lanczos_events[-1]["total"] == 2
+  assert "Pillow Lanczos (2/2)" in str(lanczos_events[-1]["message"])
+
+
+def test_pilot_json_writes_are_throttled_under_fast_lanczos(monkeypatch):
+  """Verifies pilot JSON persistence honors the minimum GCS write interval."""
+  bucket = FakeBucket("stage-bkt")
+  store = GcsRunStore(bucket=bucket, prefix="runs/r-pilot-throttle")
+  dummy_img = Image.new("RGB", (400, 400), (240, 240, 240))
+  monkeypatch.setattr(
+      "photosynthesis.vertex_runner.download_pil_rgb",
+      lambda url, sess, check_dns=True: dummy_img,
+  )
+
+  pilot_writes: list[float] = []
+  now_val = [10.0]
+  sleeps: list[float] = []
+
+  def _fake_sleep(sec: float) -> None:
+    sleeps.append(sec)
+    now_val[0] += sec
+
+  orig_write = store.write_json
+
+  def _spy_write(rel_path: str, payload):
+    if rel_path == "state/pilot_upscale.json":
+      pilot_writes.append(now_val[0])
+    return orig_write(rel_path, payload)
+
+  store.write_json = _spy_write  # type: ignore[method-assign]
+
+  items = [
+      CatalogItem(
+          id=f"SKU-{i}",
+          title=f"Product {i}",
+          image_link=f"https://cdn.example.com/{i}.jpg",
+          src_dims=[400, 400],
+          needs_upscale=True,
+      )
+      for i in range(10)
+  ]
+
+  res = run_upscale_pilot(
+      items,
+      store,
+      None,
+      model_name=MODEL_LANCZOS,
+      target_w=1500,
+      target_h=1500,
+      pilot_count=10,
+      check_dns=False,
+      pilot_write_throttle_sec=1.2,
+      clock=lambda: now_val[0],
+      sleep_fn=_fake_sleep,
+  )
+  assert res["ok_count"] == 10
+  # All 10 SKUs completed in 0 simulated seconds: only initial + final write.
+  assert len(pilot_writes) == 2
+  assert pilot_writes[1] - pilot_writes[0] == pytest.approx(1.2)
+  assert len(sleeps) == 1
+  assert sleeps[0] == pytest.approx(1.2)
+  final_saved = store.read_json("state/pilot_upscale.json")
+  assert not final_saved["in_progress"]
+  assert len(final_saved["results"]) == 10
+
+
+def test_pilot_flushes_in_progress_false_on_unexpected_exception(monkeypatch):
+  """Verifies unexpected pilot errors still flush in_progress=False."""
+  bucket = FakeBucket("stage-bkt")
+  store = GcsRunStore(bucket=bucket, prefix="runs/r-pilot-err")
+  dummy_img = Image.new("RGB", (400, 400), (240, 240, 240))
+  monkeypatch.setattr(
+      "photosynthesis.vertex_runner.download_pil_rgb",
+      lambda url, sess, check_dns=True: dummy_img,
+  )
+
+  def _boom(unused_entry: dict[str, object]) -> None:
+    del unused_entry
+    raise RuntimeError("callback failure")
+
+  items = [
+      CatalogItem(
+          id="SKU-ERR",
+          title="Fragile Item",
+          image_link="https://cdn.example.com/err.jpg",
+          src_dims=[400, 400],
+          needs_upscale=True,
+      )
+  ]
+  with pytest.raises(RuntimeError, match="callback failure"):
+    run_upscale_pilot(
+        items,
+        store,
+        None,
+        model_name=MODEL_LANCZOS,
+        target_w=1500,
+        target_h=1500,
+        pilot_count=1,
+        check_dns=False,
+        on_result_cb=_boom,
+        pilot_write_throttle_sec=0.0,
+    )
+  saved = store.read_json("state/pilot_upscale.json")
+  assert saved is not None
+  assert not saved["in_progress"]

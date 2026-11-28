@@ -13,13 +13,15 @@
 # limitations under the License.
 """SSRF-safe HTTP image dimension probing and RGB image downloading."""
 
+from collections.abc import Callable
+from collections.abc import Iterator
 import concurrent.futures as cf
 import contextlib
 import io
 import ipaddress
 import logging
 import socket
-from typing import Iterator
+from typing import Any
 from urllib.parse import urljoin
 from urllib.parse import urlparse
 
@@ -161,22 +163,64 @@ def probe_urls_concurrent(
     existing_cache: dict[str, list[int] | None] | None = None,
     max_workers: int = 48,
     check_dns: bool = True,
+    progress_cb: Callable[[dict[str, Any]], None] | None = None,
 ) -> dict[str, list[int] | None]:
-  """Probes uncached image URLs concurrently and returns updated cache map."""
+  """Probes uncached image URLs concurrently and returns updated cache map.
+
+  Args:
+    urls: Candidate image URLs to probe for pixel dimensions.
+    existing_cache: Optional pre-populated URL-to-dimensions cache; passing None
+      starts from an empty cache.
+    max_workers: Maximum concurrent HTTP probes.
+    check_dns: Whether to validate resolved public IP addresses (SSRF guard).
+    progress_cb: Optional callback receiving progress event dicts (`phase`,
+      `message`, `current`, `total`); passing None disables progress events.
+
+  Returns:
+    Dictionary mapping each unique URL to `[width, height]` or None on failure.
+  """
   cache = dict(existing_cache or {})
   missing = [u for u in dict.fromkeys(urls) if u and u not in cache]
+  total = len(missing)
   if not missing:
+    if progress_cb is not None:
+      progress_cb({
+          "phase": "probing",
+          "message": "All source image dimensions already cached.",
+          "current": len(cache),
+          "total": len(cache),
+          "force": True,
+      })
     return cache
+  if progress_cb is not None:
+    progress_cb({
+        "phase": "probing",
+        "message": f"Probing source image dimensions (0/{total})...",
+        "current": 0,
+        "total": total,
+        "force": True,
+    })
+  done = 0
   with make_http_session(pool_size=max_workers + 8) as sess:
     with cf.ThreadPoolExecutor(max_workers=max_workers) as executor:
-      results = list(
-          executor.map(
-              lambda u: probe_url_dimensions(u, sess, check_dns=check_dns),
-              missing,
-          )
-      )
-  for url, dims in zip(missing, results):
-    cache[url] = dims
+      future_to_url = {
+          executor.submit(
+              probe_url_dimensions, url, sess, check_dns=check_dns
+          ): url
+          for url in missing
+      }
+      for future in cf.as_completed(future_to_url):
+        url = future_to_url[future]
+        cache[url] = future.result()
+        done += 1
+        if progress_cb is not None:
+          progress_cb({
+              "phase": "probing",
+              "message": f"Probing source image dimensions ({done}/{total})...",
+              "current": done,
+              "total": total,
+              "force": done == total,
+          })
   return cache
 
 

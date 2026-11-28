@@ -13,6 +13,7 @@
 # limitations under the License.
 """Google Cloud Storage persistence, source staging, and IAM preflight checks."""
 
+from collections.abc import Callable
 import concurrent.futures as cf
 import datetime
 import io
@@ -20,7 +21,9 @@ import json
 import logging
 import posixpath
 import threading
+import time
 from typing import Any
+from typing import Protocol
 
 import google.auth
 from google.auth.transport import requests as auth_requests
@@ -293,8 +296,21 @@ class GcsRunStore:
       urls: list[str],
       max_workers: int = 32,
       check_dns: bool = True,
+      progress_cb: Callable[[dict[str, Any]], None] | None = None,
   ) -> tuple[dict[str, str], dict[str, str]]:
-    """Downloads unique source URLs and stages them as JPEGs in GCS."""
+    """Downloads unique source URLs and stages them as JPEGs in GCS.
+
+    Args:
+      urls: Source image URLs to deduplicate and stage.
+      max_workers: Maximum concurrent HTTP downloads and GCS uploads.
+      check_dns: Whether to validate resolved public IP addresses (SSRF guard).
+      progress_cb: Optional callback receiving progress event dicts (`phase`,
+        `message`, `current`, `total`); passing None disables progress events.
+
+    Returns:
+      Tuple of `(url_to_gcs, failed)` dictionaries mapping staged URLs to GCS
+      URIs and failed URLs to error strings.
+    """
     unique_urls = sorted({u for u in urls if u})
     existing = set(self.list_rel_paths("src_images"))
     url_to_gcs: dict[str, str] = {}
@@ -306,14 +322,40 @@ class GcsRunStore:
       if rel not in existing:
         to_upload.append((url, rel))
 
+    total_urls = len(unique_urls)
+    already_staged = total_urls - len(to_upload)
     failed: dict[str, str] = {}
     if not to_upload:
+      if progress_cb is not None and total_urls > 0:
+        progress_cb({
+            "phase": "staging_sources",
+            "message": (
+                f"Staging source images to GCS ({total_urls}/{total_urls})..."
+            ),
+            "current": total_urls,
+            "total": total_urls,
+            "force": True,
+        })
       return url_to_gcs, failed
+
+    if progress_cb is not None:
+      progress_cb({
+          "phase": "staging_sources",
+          "message": (
+              f"Staging source images to GCS ({already_staged}/{total_urls})..."
+          ),
+          "current": already_staged,
+          "total": total_urls,
+          "force": True,
+      })
 
     sess = make_http_session(pool_size=max_workers + 8)
     lock = threading.Lock()
+    cb_lock = threading.Lock()
+    completed_count = already_staged
 
     def _upload_one(pair: tuple[str, str]) -> None:
+      nonlocal completed_count
       src_url, rel_path = pair
       try:
         im = download_pil_rgb(src_url, sess, check_dns=check_dns)
@@ -324,6 +366,20 @@ class GcsRunStore:
         logger.warning("Failed staging source %s: %s", src_url, exc)
         with lock:
           failed[src_url] = str(exc)[:200]
+      with cb_lock:
+        completed_count += 1
+        current_now = completed_count
+        if progress_cb is not None:
+          progress_cb({
+              "phase": "staging_sources",
+              "message": (
+                  "Staging source images to GCS"
+                  f" ({current_now}/{total_urls})..."
+              ),
+              "current": current_now,
+              "total": total_urls,
+              "force": current_now == total_urls,
+          })
 
     with cf.ThreadPoolExecutor(max_workers=max_workers) as executor:
       list(executor.map(_upload_one, to_upload))
@@ -437,3 +493,178 @@ class GcsRunStore:
           "Signed URL generation unavailable for %s: %s", rel_path, exc
       )
     return None
+
+
+def _is_retryable_gcs_error(exc: Exception) -> bool:
+  """Returns True when an exception indicates a transient GCS 429/503 error."""
+  code = getattr(exc, "code", None)
+  if code in (429, 503):
+    return True
+  if type(exc).__name__ in ("TooManyRequests", "ServiceUnavailable"):
+    return True
+  try:
+    from google.api_core import exceptions as gcp_exc
+
+    return isinstance(
+        exc, (gcp_exc.TooManyRequests, gcp_exc.ServiceUnavailable)
+    )
+  except ImportError:
+    return False
+
+
+class CancellableTimer(Protocol):
+  """Protocol for cancellable trailing-edge flush timers."""
+
+  def cancel(self) -> None:
+    """Cancels the scheduled timer callback if it has not yet fired."""
+
+
+def _default_daemon_timer(
+    delay: float, callback: Callable[[], None]
+) -> CancellableTimer:
+  """Starts and returns a daemon threading.Timer."""
+  timer = threading.Timer(delay, callback)
+  timer.daemon = True
+  timer.start()
+  return timer
+
+
+class ThrottledJsonWriter:
+  """Thread-safe GCS JSON writer with trailing-edge flush and min interval.
+
+  Attributes:
+    store: Backing GCS run store receiving JSON writes.
+    rel_path: Relative object path under the run prefix.
+    min_interval_sec: Minimum spacing in seconds between writes to `rel_path`.
+  """
+
+  def __init__(
+      self,
+      store: GcsRunStore,
+      rel_path: str,
+      min_interval_sec: float = 1.2,
+      clock: Callable[[], float] | None = None,
+      sleep_fn: Callable[[float], None] | None = None,
+      timer_factory: (
+          Callable[[float, Callable[[], None]], CancellableTimer] | None
+      ) = None,
+      initial_write_ts: float | None = None,
+      terminal_backoff_sec: tuple[float, ...] = (1.0, 2.0),
+  ):
+    """Initializes a rate-limited writer targeting a single GCS JSON object.
+
+    Args:
+      store: Backing GCS run store.
+      rel_path: Relative object path under the run prefix.
+      min_interval_sec: Minimum spacing in seconds between consecutive writes.
+      clock: Optional monotonic clock callable; defaults to `time.monotonic`.
+      sleep_fn: Optional sleep callable; defaults to `time.sleep`.
+      timer_factory: Optional factory returning a `CancellableTimer` for
+        trailing-edge flushes; defaults to a daemon `threading.Timer`.
+      initial_write_ts: Optional timestamp of an external prior write to seed
+        the throttle window; passing None allows an immediate first write.
+      terminal_backoff_sec: Retry backoff durations (seconds) for transient
+        terminal write failures.
+    """
+    self.store = store
+    self.rel_path = rel_path
+    self.min_interval_sec = max(0.0, float(min_interval_sec))
+    self._clock = clock or time.monotonic
+    self._sleep = sleep_fn or time.sleep
+    self._timer_factory = timer_factory or _default_daemon_timer
+    self._lock = threading.Lock()
+    self._last_write_ts: float | None = initial_write_ts
+    self._pending: Any = None
+    self._timer: CancellableTimer | None = None
+    self._terminal_backoff = terminal_backoff_sec
+
+  def _cancel_timer_locked(self) -> None:
+    if self._timer is not None:
+      self._timer.cancel()
+      self._timer = None
+
+  def _write_non_terminal_locked(self, payload: Any) -> bool:
+    """Writes a non-terminal JSON snapshot while suppressing transient errors."""
+    try:
+      self.store.write_json(self.rel_path, payload)
+    except Exception as exc:
+      logger.warning(
+          "Non-fatal throttled JSON write error for %s: %s",
+          self.rel_path,
+          exc,
+      )
+      self._last_write_ts = self._clock()
+      return False
+    self._last_write_ts = self._clock()
+    return True
+
+  def flush_pending(self) -> bool:
+    """Flushes any coalesced pending non-terminal snapshot if window elapsed."""
+    with self._lock:
+      self._timer = None
+      if self._pending is None:
+        return False
+      now = self._clock()
+      if self._last_write_ts is not None and self.min_interval_sec > 0:
+        elapsed = now - self._last_write_ts
+        if elapsed + 1e-6 < self.min_interval_sec:
+          remaining = max(0.0, self.min_interval_sec - elapsed)
+          self._timer = self._timer_factory(remaining, self.flush_pending)
+          return False
+      payload = self._pending
+      self._pending = None
+      return self._write_non_terminal_locked(payload)
+
+  def write(self, payload: Any, *, terminal: bool = False) -> bool:
+    """Writes payload while honoring min_interval_sec for all object writes.
+
+    Non-terminal writes inside the throttle window are coalesced into a single
+    pending snapshot (latest wins) and flushed automatically on the trailing
+    edge via a single daemon timer. Non-terminal write errors never raise.
+    Terminal writes cancel any pending timer, sleep out any remaining throttle
+    window, and retry transient 429/503 failures with backoff before raising.
+
+    Args:
+      payload: JSON-serializable object to persist.
+      terminal: Whether this write is the final state transition.
+
+    Returns:
+      True if the payload was written immediately, or False if coalesced or a
+      non-terminal write failed.
+    """
+    with self._lock:
+      now = self._clock()
+      if not terminal:
+        if self._last_write_ts is not None and self.min_interval_sec > 0:
+          elapsed = now - self._last_write_ts
+          if elapsed + 1e-6 < self.min_interval_sec:
+            self._pending = payload
+            if self._timer is None:
+              remaining = max(0.0, self.min_interval_sec - elapsed)
+              self._timer = self._timer_factory(remaining, self.flush_pending)
+            return False
+        self._cancel_timer_locked()
+        self._pending = None
+        return self._write_non_terminal_locked(payload)
+
+      self._cancel_timer_locked()
+      self._pending = None
+      if self._last_write_ts is not None and self.min_interval_sec > 0:
+        remaining = self.min_interval_sec - (now - self._last_write_ts)
+        if remaining > 1e-6:
+          self._sleep(remaining)
+
+      max_attempts = len(self._terminal_backoff) + 1
+      for attempt in range(max_attempts):
+        try:
+          self.store.write_json(self.rel_path, payload)
+          self._last_write_ts = self._clock()
+          return True
+        except Exception as exc:
+          if attempt < len(self._terminal_backoff) and _is_retryable_gcs_error(
+              exc
+          ):
+            self._sleep(self._terminal_backoff[attempt])
+            continue
+          raise
+      return False
