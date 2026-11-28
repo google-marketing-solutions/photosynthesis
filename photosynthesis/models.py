@@ -15,9 +15,11 @@
 
 from dataclasses import dataclass
 from dataclasses import field
+import datetime
 import hashlib
 import re
 from typing import Any
+import urllib.parse
 
 # Supported execution models and standard Vertex AI list rates (USD / 1M tok).
 MODEL_LANCZOS = "lanczos"
@@ -323,3 +325,147 @@ def sanitize_csv_cell(value: Any) -> str:
   if text and text[0] in ("=", "+", "-", "@", "\t", "\r"):
     return f"'{text}"
   return text
+
+
+_SAFE_GCP_ID_RE = re.compile(r"^[a-zA-Z0-9._:-]{1,128}$")
+_SAFE_PATH_SEGMENT_RE = re.compile(r"^[a-zA-Z0-9_-]{1,128}$")
+_CLOUD_RUN_EXEC_RE = re.compile(
+    r"^projects/([^/]+)/locations/([^/]+)/jobs/([^/]+)/executions/([^/]+)$"
+)
+_VERTEX_BATCH_JOB_RE = re.compile(
+    r"^projects/([^/]+)/locations/([^/]+)/batchPredictionJobs/([^/]+)$"
+)
+
+
+def _is_valid_gcp_project(value: str) -> bool:
+  """Returns True when value is a safe GCP project ID without dot-segments."""
+  if not value or value in (".", "..") or ".." in value:
+    return False
+  return bool(_SAFE_GCP_ID_RE.fullmatch(value))
+
+
+def _is_valid_path_segment(value: str) -> bool:
+  """Returns True when value is a safe Cloud Console URL path segment."""
+  return bool(value and _SAFE_PATH_SEGMENT_RE.fullmatch(value))
+
+
+def build_cloud_run_console_url(
+    project_id: str,
+    region: str = "",
+    job_name: str = "",
+    execution_name: str = "",
+) -> str:
+  """Builds a validated Google Cloud Console URL for a Cloud Run Job run."""
+  proj = (project_id or "").strip()
+  if not _is_valid_gcp_project(proj):
+    return ""
+  q_proj = urllib.parse.quote(proj, safe="")
+
+  exec_match = _CLOUD_RUN_EXEC_RE.fullmatch((execution_name or "").strip())
+  if exec_match:
+    exec_proj, exec_region, exec_job, exec_id = exec_match.groups()
+    if (
+        _is_valid_gcp_project(exec_proj)
+        and _is_valid_path_segment(exec_region)
+        and _is_valid_path_segment(exec_job)
+        and _is_valid_path_segment(exec_id)
+    ):
+      q_reg = urllib.parse.quote(exec_region, safe="")
+      q_exec = urllib.parse.quote(exec_id, safe="")
+      return (
+          "https://console.cloud.google.com/run/jobs/executions/details/"
+          f"{q_reg}/{q_exec}/tasks?project={q_proj}"
+      )
+
+  reg = (region or "").strip()
+  jname = (job_name or "").strip()
+  if _is_valid_path_segment(reg) and _is_valid_path_segment(jname):
+    q_reg = urllib.parse.quote(reg, safe="")
+    q_job = urllib.parse.quote(jname, safe="")
+    return (
+        "https://console.cloud.google.com/run/jobs/details/"
+        f"{q_reg}/{q_job}/executions?project={q_proj}"
+    )
+  return ""
+
+
+def build_vertex_batch_console_url(
+    job_name: str,
+    project_id: str = "",
+) -> str:
+  """Builds a validated Cloud Console URL for a Vertex AI Batch job."""
+  match = _VERTEX_BATCH_JOB_RE.fullmatch((job_name or "").strip())
+  if not match:
+    return ""
+  parsed_proj, location, job_id = match.groups()
+  eff_proj = (project_id or "").strip() or parsed_proj.strip()
+  if not (
+      _is_valid_gcp_project(parsed_proj.strip())
+      and _is_valid_gcp_project(eff_proj)
+      and _is_valid_path_segment(location)
+      and _is_valid_path_segment(job_id)
+  ):
+    return ""
+  q_loc = urllib.parse.quote(location, safe="")
+  q_job = urllib.parse.quote(job_id, safe="")
+  q_proj = urllib.parse.quote(eff_proj, safe="")
+  return (
+      "https://console.cloud.google.com/vertex-ai/locations/"
+      f"{q_loc}/batch-predictions/{q_job}?project={q_proj}"
+  )
+
+
+def build_vertex_batch_list_console_url(project_id: str) -> str:
+  """Builds a validated Cloud Console URL for the Vertex AI Batch job list."""
+  proj = (project_id or "").strip()
+  if not _is_valid_gcp_project(proj):
+    return ""
+  return (
+      "https://console.cloud.google.com/vertex-ai/batch-predictions"
+      f"?project={urllib.parse.quote(proj, safe='')}"
+  )
+
+
+def to_iso_utc(value: Any) -> str | None:
+  """Normalizes a datetime or ISO string into an ISO-8601 UTC string.
+
+  Args:
+    value: A datetime instance, ISO-8601 string, or None.
+
+  Returns:
+    Normalized UTC ISO-8601 string, or None when `value` is None, blank,
+    invalid, or of an unsupported type.
+  """
+  if value is None:
+    return None
+  if isinstance(value, datetime.datetime):
+    if value.tzinfo is None:
+      dt = value.replace(tzinfo=datetime.timezone.utc)
+    else:
+      dt = value.astimezone(datetime.timezone.utc)
+    return dt.isoformat()
+  if isinstance(value, str):
+    dt = parse_iso_utc(value)
+    return dt.isoformat() if dt is not None else None
+  return None
+
+
+def parse_iso_utc(raw: str | None) -> datetime.datetime | None:
+  """Parses an ISO-8601 timestamp string into a UTC-aware datetime.
+
+  Args:
+    raw: ISO-8601 timestamp string (naive, offset-aware, or trailing `Z`), or
+      None.
+
+  Returns:
+    UTC-aware datetime on success, or None if `raw` is empty or invalid.
+  """
+  if not raw:
+    return None
+  try:
+    dt = datetime.datetime.fromisoformat(raw.strip())
+  except ValueError:
+    return None
+  if dt.tzinfo is None:
+    return dt.replace(tzinfo=datetime.timezone.utc)
+  return dt.astimezone(datetime.timezone.utc)

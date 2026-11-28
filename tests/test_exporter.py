@@ -15,6 +15,7 @@
 
 import base64
 import csv
+import datetime
 import io
 import json
 from types import SimpleNamespace
@@ -24,12 +25,18 @@ from photosynthesis.exporter import collect_status_and_export
 from photosynthesis.exporter import export_chunked_zips_to_gcs
 from photosynthesis.exporter import extract_req_sig_and_image
 from photosynthesis.exporter import poll_and_unpack_batch_step
+from photosynthesis.exporter import summarize_persisted_batch_state
 from photosynthesis.exporter import validate_archive_subpath
 from photosynthesis.exporter import write_manifest_csv
 from photosynthesis.gcs_store import GcsRunStore
+from photosynthesis.models import build_cloud_run_console_url
+from photosynthesis.models import build_vertex_batch_console_url
+from photosynthesis.models import build_vertex_batch_list_console_url
 from photosynthesis.models import CatalogItem
 from photosynthesis.models import MODEL_FLASH_IMAGE
+from photosynthesis.models import parse_iso_utc
 from photosynthesis.models import short_sha
+from photosynthesis.models import to_iso_utc
 from PIL import Image
 import pytest
 from tests.test_vertex_runner import FakeBucket
@@ -387,3 +394,627 @@ def test_cli_validate_command(tmp_path):
   csv_path = tmp_path / "sample.csv"
   csv_path.write_text(build_sample_csv(), encoding="utf-8")
   assert cli_main(["validate", "--input", str(csv_path)]) == 0
+
+
+def test_batch_step_enrichment_stages_timestamps_and_completion_stats():
+  """Verifies batch polling enriches stage, timestamps, and completion stats."""
+  bucket = FakeBucket("stage-bkt")
+  store = GcsRunStore(bucket=bucket, prefix="runs/r-enrich")
+
+  now = datetime.datetime.now(datetime.timezone.utc)
+  created = now - datetime.timedelta(minutes=5)
+  started = now - datetime.timedelta(minutes=3)
+
+  store.write_json(
+      "state/step4_upscale_batch_state.json",
+      {
+          "step_tag": "step4_upscale",
+          "model": MODEL_FLASH_IMAGE,
+          "target_w": 1500,
+          "target_h": 1500,
+          "fit_mode": "pad",
+          "jobs": [{
+              "shard": 1,
+              "job_name": "projects/p/locations/global/batchPredictionJobs/50",
+              "dest_gcs_uri": store.gcs_uri("jobs/out_50"),
+              "request_count": 20,
+              "processed": False,
+          }],
+      },
+  )
+
+  # 1) Queued state
+  queued_vertex = SimpleNamespace(
+      batches=SimpleNamespace(
+          get=lambda name: SimpleNamespace(
+              name=name,
+              state="JOB_STATE_PENDING",
+              completion_stats=None,
+              create_time=created,
+              start_time=None,
+              update_time=now,
+              end_time=None,
+              output_info=None,
+              error=None,
+          )
+      )
+  )
+  queued_res = poll_and_unpack_batch_step("step4_upscale", store, queued_vertex)
+  assert queued_res["stage"] == "queued"
+  assert queued_res["is_active"]
+  assert "50% discounted capacity" in queued_res["stage_description"]
+  assert queued_res["total_requests"] == 20
+  assert queued_res["completed_requests"] == 0
+  assert queued_res["elapsed_sec"] >= 290
+  shard0 = queued_res["jobs"][0]
+  assert shard0["completion_stats"] == {
+      "successful_count": 0,
+      "failed_count": 0,
+      "incomplete_count": 20,
+  }
+  assert shard0["create_time"] is not None
+
+  # 2) Running state with partial completion stats
+  running_vertex = SimpleNamespace(
+      batches=SimpleNamespace(
+          get=lambda name: SimpleNamespace(
+              name=name,
+              state="JOB_STATE_RUNNING",
+              completion_stats=SimpleNamespace(
+                  successful_count=12, failed_count=1, incomplete_count=7
+              ),
+              create_time=created,
+              start_time=started,
+              update_time=now,
+              end_time=None,
+              output_info=None,
+              error=None,
+          )
+      )
+  )
+  running_res = poll_and_unpack_batch_step(
+      "step4_upscale", store, running_vertex
+  )
+  assert running_res["stage"] == "running"
+  assert running_res["is_active"]
+  assert running_res["succeeded_requests"] == 12
+  assert running_res["failed_requests"] == 1
+  assert running_res["completed_requests"] == 13
+  assert running_res["jobs"][0]["start_time"] is not None
+
+  # 3) Failed state
+  failed_vertex = SimpleNamespace(
+      batches=SimpleNamespace(
+          get=lambda name: SimpleNamespace(
+              name=name,
+              state="JOB_STATE_FAILED",
+              completion_stats=SimpleNamespace(
+                  successful_count=0, failed_count=20, incomplete_count=0
+              ),
+              create_time=created,
+              start_time=started,
+              update_time=now,
+              end_time=now,
+              output_info=None,
+              error=SimpleNamespace(message="Quota exceeded"),
+          )
+      )
+  )
+  failed_res = poll_and_unpack_batch_step("step4_upscale", store, failed_vertex)
+  assert failed_res["stage"] == "failed"
+  assert not failed_res["is_active"]
+  assert failed_res["failed_requests"] == 20
+
+
+def test_collect_status_and_export_emits_progress_phases():
+  """Verifies export emits polling and ZIP-building progress phases."""
+  bucket = FakeBucket("stage-bkt")
+  store = GcsRunStore(bucket=bucket, prefix="runs/r-exp-prog")
+  buf = io.BytesIO()
+  Image.new("RGB", (200, 200), (100, 120, 140)).save(buf, format="JPEG")
+  uri = store.save_final_jpeg(
+      buf.getvalue(), "main_upscaled/SKU1_1500x1500.jpg"
+  )
+  store.upsert_results_jsonl(
+      "step4_upscale",
+      [{
+          "task_key": "SKU1::main_upscale",
+          "id": "SKU1",
+          "title": "Sample",
+          "step": "step4_main_upscale",
+          "slot_index": 1,
+          "model": MODEL_FLASH_IMAGE,
+          "source": "pilot",
+          "status": "ok",
+          "gcs_path": uri,
+          "rel_subpath": "main_upscaled/SKU1_1500x1500.jpg",
+          "in_tokens": 100,
+          "out_tokens": 200,
+          "cost_usd": 0.01,
+      }],
+  )
+  events: list[dict[str, object]] = []
+  collect_status_and_export(
+      store,
+      None,
+      [
+          CatalogItem(
+              id="SKU1", title="Sample", image_link="https://ex.com/1.jpg"
+          )
+      ],
+      build_zips=True,
+      progress_cb=events.append,
+  )
+  phases = [str(e["phase"]) for e in events]
+  assert "polling_batch" in phases
+  assert "building_zips" in phases
+
+
+def test_cloud_console_url_builders_and_exporter_shard_links():
+  """Verifies Cloud Run and Vertex AI Cloud Console deep-link builders."""
+  # Cloud Run Job execution URL + fallback when exec_id is absent.
+  exec_url = build_cloud_run_console_url(
+      project_id="my-gcp-proj",
+      region="us-central1",
+      job_name="photosynthesis-worker",
+      execution_name=(
+          "projects/12345/locations/us-central1/jobs/"
+          "photosynthesis-worker/executions/photosynthesis-worker-abc12"
+      ),
+  )
+  assert exec_url == (
+      "https://console.cloud.google.com/run/jobs/executions/details/"
+      "us-central1/photosynthesis-worker-abc12/tasks?project=my-gcp-proj"
+  )
+
+  fallback_url = build_cloud_run_console_url(
+      project_id="my-gcp-proj",
+      region="us-central1",
+      job_name="photosynthesis-worker",
+      execution_name="",
+  )
+  assert fallback_url == (
+      "https://console.cloud.google.com/run/jobs/details/"
+      "us-central1/photosynthesis-worker/executions?project=my-gcp-proj"
+  )
+  assert not build_cloud_run_console_url("", "us-central1", "job")
+  assert not build_cloud_run_console_url("bad/proj", "us-central1", "job")
+
+  # Vertex AI Batch Prediction Job URL prefers human-readable project_id.
+  vertex_url = build_vertex_batch_console_url(
+      "projects/999888/locations/global/batchPredictionJobs/777666",
+      project_id="my-gcp-proj",
+  )
+  assert vertex_url == (
+      "https://console.cloud.google.com/vertex-ai/locations/global/"
+      "batch-predictions/777666?project=my-gcp-proj"
+  )
+  # Falls back to parsed project segment when project_id is empty.
+  assert build_vertex_batch_console_url(
+      "projects/999888/locations/us-central1/batchPredictionJobs/555"
+  ) == (
+      "https://console.cloud.google.com/vertex-ai/locations/us-central1/"
+      "batch-predictions/555?project=999888"
+  )
+  assert not build_vertex_batch_console_url("invalid-resource", "my-proj")
+  assert build_vertex_batch_list_console_url("my-gcp-proj") == (
+      "https://console.cloud.google.com/vertex-ai/batch-predictions"
+      "?project=my-gcp-proj"
+  )
+  assert not build_vertex_batch_list_console_url("")
+
+  # Verify poll_and_unpack_batch_step populates shard and step console_urls.
+  bucket = FakeBucket("stage-bkt")
+  store = GcsRunStore(bucket=bucket, prefix="runs/r-console")
+  store.write_json(
+      "state/step4_upscale_batch_state.json",
+      {
+          "step_tag": "step4_upscale",
+          "model": MODEL_FLASH_IMAGE,
+          "target_w": 1500,
+          "target_h": 1500,
+          "fit_mode": "pad",
+          "jobs": [
+              {
+                  "shard": 1,
+                  "job_name": (
+                      "projects/999888/locations/global/"
+                      "batchPredictionJobs/1001"
+                  ),
+                  "dest_gcs_uri": store.gcs_uri("jobs/out_1"),
+                  "request_count": 10,
+                  "processed": False,
+              },
+              {
+                  "shard": 2,
+                  "job_name": (
+                      "projects/999888/locations/global/"
+                      "batchPredictionJobs/1002"
+                  ),
+                  "dest_gcs_uri": store.gcs_uri("jobs/out_2"),
+                  "request_count": 10,
+                  "processed": False,
+              },
+          ],
+      },
+  )
+  fake_vertex = SimpleNamespace(
+      batches=SimpleNamespace(
+          get=lambda name: SimpleNamespace(
+              name=name,
+              state="JOB_STATE_RUNNING",
+              completion_stats=None,
+              output_info=None,
+              error=None,
+          )
+      )
+  )
+  res = poll_and_unpack_batch_step(
+      "step4_upscale", store, fake_vertex, project_id="my-gcp-proj"
+  )
+  assert res["jobs"][0]["console_url"] == (
+      "https://console.cloud.google.com/vertex-ai/locations/global/"
+      "batch-predictions/1001?project=my-gcp-proj"
+  )
+  assert res["jobs"][1]["console_url"] == (
+      "https://console.cloud.google.com/vertex-ai/locations/global/"
+      "batch-predictions/1002?project=my-gcp-proj"
+  )
+  # Multi-shard step summary links to the project batch-predictions list.
+  assert res["console_url"] == (
+      "https://console.cloud.google.com/vertex-ai/batch-predictions"
+      "?project=my-gcp-proj"
+  )
+
+
+@pytest.mark.parametrize(
+    "unknown_state", ("JOB_STATE_PAUSED", "JOB_STATE_UNSPECIFIED", "")
+)
+def test_unknown_vertex_state_stays_active_and_never_false_succeeded(
+    unknown_state: str,
+):
+  """Verifies unknown Vertex AI states remain active instead of succeeded."""
+  bucket = FakeBucket("stage-bkt")
+  store = GcsRunStore(bucket=bucket, prefix="runs/r-unknown")
+  store.write_json(
+      "state/step4_upscale_batch_state.json",
+      {
+          "step_tag": "step4_upscale",
+          "model": MODEL_FLASH_IMAGE,
+          "target_w": 1500,
+          "target_h": 1500,
+          "fit_mode": "pad",
+          "jobs": [{
+              "shard": 1,
+              "job_name": "projects/p/locations/global/batchPredictionJobs/88",
+              "dest_gcs_uri": store.gcs_uri("jobs/out_88"),
+              "request_count": 5,
+              "processed": False,
+          }],
+      },
+  )
+  fake_vertex = SimpleNamespace(
+      batches=SimpleNamespace(
+          get=lambda name, st=unknown_state: SimpleNamespace(
+              name=name,
+              state=st,
+              completion_stats=None,
+              output_info=None,
+              error=None,
+          )
+      )
+  )
+  res = poll_and_unpack_batch_step("step4_upscale", store, fake_vertex)
+  assert res["code"] == "still_running"
+  assert res["stage"] == "running"
+  assert res["is_active"]
+
+
+def test_succeeded_stage_description_distinguishes_unpacked_vs_pending():
+  """Verifies succeeded description reflects whether outputs are unpacked."""
+  bucket = FakeBucket("stage-bkt")
+  store = GcsRunStore(bucket=bucket, prefix="runs/r-succ-desc")
+  store.write_json(
+      "state/step4_upscale_batch_state.json",
+      {
+          "step_tag": "step4_upscale",
+          "model": MODEL_FLASH_IMAGE,
+          "target_w": 1500,
+          "target_h": 1500,
+          "fit_mode": "pad",
+          "jobs": [{
+              "shard": 1,
+              "job_name": "projects/p/locations/global/batchPredictionJobs/91",
+              "dest_gcs_uri": store.gcs_uri("jobs/out_91"),
+              "request_count": 4,
+              "processed": False,
+          }],
+      },
+  )
+  fake_vertex = SimpleNamespace(
+      batches=SimpleNamespace(
+          get=lambda name: SimpleNamespace(
+              name=name,
+              state="JOB_STATE_SUCCEEDED",
+              completion_stats=SimpleNamespace(
+                  successful_count=4, failed_count=0, incomplete_count=0
+              ),
+              output_info=None,
+              error=None,
+          )
+      )
+  )
+  pending_res = poll_and_unpack_batch_step(
+      "step4_upscale", store, fake_vertex, unpack_outputs=False
+  )
+  assert pending_res["stage"] == "succeeded"
+  assert "Unpack & Build ZIPs" in pending_res["stage_description"]
+
+  # Once marked processed, description reflects unpacked outputs.
+  state = store.read_json("state/step4_upscale_batch_state.json")
+  state["jobs"][0]["processed"] = True
+  store.write_json("state/step4_upscale_batch_state.json", state)
+  unpacked_res = poll_and_unpack_batch_step(
+      "step4_upscale", store, fake_vertex, unpack_outputs=False
+  )
+  assert unpacked_res["stage"] == "succeeded"
+  assert "unpacked in Cloud Storage" in unpacked_res["stage_description"]
+
+
+def test_read_only_poll_skips_rewriting_unchanged_batch_state():
+  """Verifies read-only batch status polling skips redundant GCS rewrites."""
+  bucket = FakeBucket("stage-bkt")
+  store = GcsRunStore(bucket=bucket, prefix="runs/r-readonly")
+  store.write_json(
+      "state/step4_upscale_batch_state.json",
+      {
+          "step_tag": "step4_upscale",
+          "model": MODEL_FLASH_IMAGE,
+          "target_w": 1500,
+          "target_h": 1500,
+          "fit_mode": "pad",
+          "jobs": [{
+              "shard": 1,
+              "job_name": "projects/p/locations/global/batchPredictionJobs/7",
+              "dest_gcs_uri": store.gcs_uri("jobs/out_7"),
+              "request_count": 10,
+              "processed": False,
+          }],
+      },
+  )
+  fake_vertex = SimpleNamespace(
+      batches=SimpleNamespace(
+          get=lambda name: SimpleNamespace(
+              name=name,
+              state="JOB_STATE_RUNNING",
+              completion_stats=None,
+              output_info=None,
+              error=None,
+          )
+      )
+  )
+  writes: list[str] = []
+  orig_write = store.write_json
+
+  def _spy_write(rel_path: str, payload):
+    writes.append(rel_path)
+    return orig_write(rel_path, payload)
+
+  store.write_json = _spy_write  # type: ignore[method-assign]
+
+  # First poll records initial state transition (writes once).
+  poll_and_unpack_batch_step(
+      "step4_upscale", store, fake_vertex, unpack_outputs=False
+  )
+  assert writes == ["state/step4_upscale_batch_state.json"]
+
+  # Second identical poll does NOT rewrite batch_state.json.
+  writes.clear()
+  poll_and_unpack_batch_step(
+      "step4_upscale", store, fake_vertex, unpack_outputs=False
+  )
+  assert not writes
+
+
+def test_console_url_builders_reject_dot_segments_and_invalid_captures():
+  """Verifies path-traversal dot segments are rejected in console URLs."""
+  assert not build_cloud_run_console_url("my-proj", "..", "job")
+  assert not build_cloud_run_console_url("my-proj", "us-central1", "..")
+  assert not build_cloud_run_console_url("..", "us-central1", "job")
+  assert not build_cloud_run_console_url(
+      "my-proj",
+      execution_name="projects/p/locations/../jobs/j/executions/..",
+  )
+  assert not build_cloud_run_console_url(
+      "my-proj",
+      execution_name="projects/../locations/us-central1/jobs/j/executions/e1",
+  )
+  assert not build_vertex_batch_console_url(
+      "projects/p/locations/../batchPredictionJobs/123",
+      project_id="my-proj",
+  )
+  assert not build_vertex_batch_console_url(
+      "projects/../locations/global/batchPredictionJobs/123",
+      project_id="my-proj",
+  )
+
+
+def test_to_iso_utc_and_parse_iso_utc_normalize_offsets_and_reject_garbage():
+  """Verifies to_iso_utc normalizes non-UTC strings and rejects invalid text."""
+  assert to_iso_utc("2026-11-27T10:00:00-08:00") == "2026-11-27T18:00:00+00:00"
+  assert to_iso_utc("2026-11-27T10:00:00Z") == "2026-11-27T10:00:00+00:00"
+  assert to_iso_utc("not-a-timestamp") is None
+  assert to_iso_utc("   ") is None
+  assert to_iso_utc(None) is None
+  parsed = parse_iso_utc("2026-11-27T10:00:00-08:00")
+  assert parsed is not None
+  assert parsed.hour == 18
+  assert parsed.tzinfo == datetime.timezone.utc
+
+
+def test_summarize_persisted_batch_state_branches():
+  """Verifies summarize_persisted_batch_state across empty and job states."""
+  assert summarize_persisted_batch_state(None) is None
+  assert summarize_persisted_batch_state({"jobs": []}) is None
+
+  running = summarize_persisted_batch_state(
+      {
+          "jobs": [{
+              "shard": 1,
+              "job_name": "projects/p/locations/global/batchPredictionJobs/10",
+              "request_count": 12,
+              "last_state": "JOB_STATE_RUNNING",
+              "processed": False,
+          }]
+      },
+      project_id="proj-a",
+  )
+  assert running is not None
+  assert running["code"] == "still_running"
+  assert running["stage"] == "running"
+  assert running["is_active"]
+  assert "batch-predictions/10?project=proj-a" in running["console_url"]
+
+  failed = summarize_persisted_batch_state({
+      "jobs": [{
+          "shard": 1,
+          "job_name": "projects/p/locations/global/batchPredictionJobs/11",
+          "request_count": 12,
+          "last_state": "JOB_STATE_FAILED",
+          "processed": False,
+      }]
+  })
+  assert failed is not None
+  assert failed["code"] == "failed"
+  assert failed["stage"] == "failed"
+  assert not failed["is_active"]
+
+  succeeded = summarize_persisted_batch_state({
+      "jobs": [{
+          "shard": 1,
+          "job_name": "projects/p/locations/global/batchPredictionJobs/12",
+          "request_count": 12,
+          "last_state": "JOB_STATE_SUCCEEDED",
+          "processed": True,
+      }]
+  })
+  assert succeeded is not None
+  assert succeeded["code"] == "ready"
+  assert succeeded["stage"] == "succeeded"
+  assert not succeeded["is_active"]
+
+  # JOB_STATE_SUCCEEDED with all requests failed classifies as failed.
+  all_failed_job = summarize_persisted_batch_state({
+      "jobs": [{
+          "shard": 1,
+          "job_name": "projects/p/locations/global/batchPredictionJobs/13",
+          "request_count": 5,
+          "last_state": "JOB_STATE_SUCCEEDED",
+          "stats": {"succeeded": 0, "failed": 5, "incomplete": 0},
+          "processed": True,
+      }]
+  })
+  assert all_failed_job is not None
+  assert all_failed_job["stage"] == "failed"
+
+
+def test_collect_status_and_export_read_only_preserves_and_reconciles():
+  """Verifies read-only status polls preserve prior deliverables accurately."""
+  bucket = FakeBucket("stage-bkt")
+  store = GcsRunStore(bucket=bucket, prefix="runs/r-readonly-export")
+  prior_manifest = {
+      "rel_path": "deliverables/image_manifest_and_cost_report.csv",
+      "row_count": 2,
+      "total_cost_usd": 0.25,
+  }
+  store.write_json(
+      "state/export_summary.json",
+      {
+          "any_running": False,
+          "counts": {
+              "main_upscaled_ok": 2,
+              "additional_ok": 0,
+              "lifestyle_ok": 0,
+              "total_ok": 2,
+              "total_failed": 0,
+          },
+          "zips": {
+              "zipped_images": 2,
+              "zip_parts": 1,
+              "zip_files": [{
+                  "filename": "part1.zip",
+                  "rel_path": "zips/part1.zip",
+                  "image_count": 2,
+                  "size_bytes": 512,
+              }],
+          },
+          "manifest": prior_manifest,
+          "total_cost_usd": 0.25,
+      },
+  )
+  items = [
+      CatalogItem(id="SKU1", title="Item 1", image_link="https://ex.com/1.jpg")
+  ]
+
+  # Read-only poll with empty records preserves zips/manifest/counts/cost even
+  # when build_zips=True without overwriting deliverables CSV.
+  res_preserved = collect_status_and_export(
+      store, None, items, build_zips=True, unpack_outputs=False
+  )
+  assert res_preserved["manifest"] == prior_manifest
+  assert res_preserved["counts"]["main_upscaled_ok"] == 2
+  assert res_preserved["total_cost_usd"] == pytest.approx(0.25)
+  assert not store.exists("deliverables/image_manifest_and_cost_report.csv")
+
+  # After a new pilot result is appended, read-only poll updates manifest and
+  # total_cost_usd so counts and cost remain consistent.
+  store.upsert_results_jsonl(
+      "step4_upscale",
+      [{
+          "task_key": "SKU1::main_upscale",
+          "id": "SKU1",
+          "title": "Item 1",
+          "step": "step4_main_upscale",
+          "slot_index": 1,
+          "model": MODEL_FLASH_IMAGE,
+          "source": "pilot",
+          "status": "ok",
+          "gcs_path": "gs://stage-bkt/runs/r/final_images/main_upscaled/1.jpg",
+          "rel_subpath": "main_upscaled/1.jpg",
+          "in_tokens": 100,
+          "out_tokens": 200,
+          "cost_usd": 0.77,
+      }],
+  )
+  res_updated = collect_status_and_export(
+      store, None, items, build_zips=False, unpack_outputs=False
+  )
+  assert res_updated["counts"]["main_upscaled_ok"] == 1
+  assert res_updated["total_cost_usd"] == pytest.approx(0.77)
+  assert res_updated["manifest"]["row_count"] == 1
+
+  # In-place record upsert (same row count, updated cost) regenerates manifest
+  # because the source digest changed.
+  store.upsert_results_jsonl(
+      "step4_upscale",
+      [{
+          "task_key": "SKU1::main_upscale",
+          "id": "SKU1",
+          "title": "Item 1",
+          "step": "step4_main_upscale",
+          "slot_index": 1,
+          "model": MODEL_FLASH_IMAGE,
+          "source": "pilot",
+          "status": "ok",
+          "gcs_path": "gs://stage-bkt/runs/r/final_images/main_upscaled/1.jpg",
+          "rel_subpath": "main_upscaled/1.jpg",
+          "in_tokens": 100,
+          "out_tokens": 200,
+          "cost_usd": 1.25,
+      }],
+  )
+  res_in_place = collect_status_and_export(
+      store, None, items, build_zips=False, unpack_outputs=False
+  )
+  assert res_in_place["total_cost_usd"] == pytest.approx(1.25)
+  assert res_in_place["manifest"]["total_cost_usd"] == pytest.approx(1.25)

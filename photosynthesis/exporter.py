@@ -14,13 +14,16 @@
 """Vertex AI Batch output unpacker, chunked GCS ZIP builder, and CSV report."""
 
 import base64
+from collections.abc import Callable
 import concurrent.futures as cf
 import csv
+import datetime
 import io
 import json
 import logging
 import os
 import tempfile
+import types
 from typing import Any
 import zipfile
 
@@ -28,11 +31,15 @@ from photosynthesis.gcs_store import ALLOWED_FINAL_IMAGE_PREFIXES
 from photosynthesis.gcs_store import GcsRunStore
 from photosynthesis.gcs_store import parse_gcs_uri
 from photosynthesis.gcs_store import validate_rel_path
+from photosynthesis.models import build_vertex_batch_console_url
+from photosynthesis.models import build_vertex_batch_list_console_url
 from photosynthesis.models import CatalogItem
 from photosynthesis.models import compute_usage_cost
 from photosynthesis.models import DEFAULT_IMAGES_PER_ZIP
+from photosynthesis.models import parse_iso_utc
 from photosynthesis.models import sanitize_csv_cell
 from photosynthesis.models import short_sha
+from photosynthesis.models import to_iso_utc
 from photosynthesis.prober import fit_to_target
 from PIL import Image
 
@@ -54,6 +61,7 @@ FAILURE_STATES = frozenset({
     "JOB_STATE_CANCELLING",
     "JOB_STATE_EXPIRED",
 })
+TERMINAL_STATES = SUCCESS_STATES | FAILURE_STATES
 
 MANIFEST_HEADERS = [
     "id",
@@ -119,6 +127,51 @@ def extract_req_sig_and_image(
   return req_sig, None, usage, "no_inline_image_in_response"
 
 
+STAGE_DESCRIPTIONS = types.MappingProxyType({
+    "not_submitted": (
+        "No Vertex AI Batch job submitted yet (Pilot or local Lanczos only)."
+    ),
+    "queued": (
+        "Queued in Vertex AI Serverless Batch for 50% discounted capacity"
+        " (typically 2–10 min)."
+    ),
+    "running": "Running Gemini batch inference on Vertex AI.",
+    "succeeded": (
+        "Batch inference succeeded and outputs are unpacked in Cloud Storage."
+    ),
+    "succeeded_unpacked_pending": (
+        "Batch inference succeeded — click Unpack & Build ZIPs to save"
+        " deliverables."
+    ),
+    "partial": (
+        "Batch completed with partial failures; successful outputs are saved"
+        " and failed tasks can be retried."
+    ),
+    "failed": (
+        "Vertex AI Batch job failed or was cancelled. Review errors or retry"
+        " failed tasks."
+    ),
+})
+
+
+def _compute_elapsed_sec(
+    start_time: str | None,
+    create_time: str | None,
+    end_time: str | None,
+    now: datetime.datetime | None = None,
+) -> int:
+  """Computes non-negative elapsed seconds from start/create to end or now."""
+  anchor = parse_iso_utc(start_time) or parse_iso_utc(create_time)
+  if anchor is None:
+    return 0
+  end_dt = (
+      parse_iso_utc(end_time)
+      or now
+      or datetime.datetime.now(datetime.timezone.utc)
+  )
+  return max(0, int((end_dt - anchor).total_seconds()))
+
+
 def _extract_completion_stats(
     stats_obj: Any, total_reqs: int
 ) -> dict[str, int]:
@@ -130,9 +183,18 @@ def _extract_completion_stats(
         "failed": 0,
         "incomplete": total_reqs,
     }
-  succ = int(getattr(stats_obj, "successful_count", 0) or 0)
-  fail = int(getattr(stats_obj, "failed_count", 0) or 0)
-  inc = int(getattr(stats_obj, "incomplete_count", 0) or 0)
+  if isinstance(stats_obj, dict):
+    succ = int(
+        stats_obj.get("successful_count") or stats_obj.get("succeeded") or 0
+    )
+    fail = int(stats_obj.get("failed_count") or stats_obj.get("failed") or 0)
+    inc = int(
+        stats_obj.get("incomplete_count") or stats_obj.get("incomplete") or 0
+    )
+  else:
+    succ = int(getattr(stats_obj, "successful_count", 0) or 0)
+    fail = int(getattr(stats_obj, "failed_count", 0) or 0)
+    inc = int(getattr(stats_obj, "incomplete_count", 0) or 0)
   return {
       "total": total_reqs,
       "succeeded": succ,
@@ -141,39 +203,244 @@ def _extract_completion_stats(
   }
 
 
+def _to_completion_stats_dict(stats: dict[str, int]) -> dict[str, int]:
+  """Converts internal stats counters to Vertex completion_stats field names."""
+  return {
+      "successful_count": int(stats.get("succeeded", 0) or 0),
+      "failed_count": int(stats.get("failed", 0) or 0),
+      "incomplete_count": int(stats.get("incomplete", 0) or 0),
+  }
+
+
+def _build_shard_entry(
+    jb: dict[str, Any],
+    state_str: str,
+    req_cnt: int,
+    stats: dict[str, int],
+    project_id: str = "",
+) -> dict[str, Any]:
+  """Builds an enriched shard status dictionary with timestamps and stats."""
+  create_time = to_iso_utc(jb.get("create_time"))
+  start_time = to_iso_utc(jb.get("start_time"))
+  update_time = to_iso_utc(jb.get("update_time"))
+  end_time = to_iso_utc(jb.get("end_time"))
+  job_name = str(jb.get("job_name") or "")
+  console_url = build_vertex_batch_console_url(job_name, project_id=project_id)
+  return {
+      "shard": jb.get("shard"),
+      "job_name": jb.get("job_name"),
+      "console_url": console_url,
+      "state": state_str,
+      "processed": bool(jb.get("processed")),
+      "request_count": req_cnt,
+      "stats": stats,
+      "completion_stats": _to_completion_stats_dict(stats),
+      "create_time": create_time,
+      "start_time": start_time,
+      "update_time": update_time,
+      "end_time": end_time,
+      "elapsed_sec": _compute_elapsed_sec(start_time, create_time, end_time),
+  }
+
+
+def _summarize_batch_step(
+    code: str,
+    jobs_summary: list[dict[str, Any]],
+    errors: list[str],
+    newly_unpacked: int,
+    project_id: str = "",
+) -> dict[str, Any]:
+  """Builds an enriched batch step summary with stage, counts, and elapsed."""
+  total_requests = sum(int(j.get("request_count") or 0) for j in jobs_summary)
+  succeeded_requests = sum(
+      int((j.get("completion_stats") or {}).get("successful_count") or 0)
+      for j in jobs_summary
+  )
+  failed_requests = sum(
+      int((j.get("completion_stats") or {}).get("failed_count") or 0)
+      for j in jobs_summary
+  )
+  completed_requests = succeeded_requests + failed_requests
+
+  states = [str(j.get("state") or "") for j in jobs_summary]
+  running_states = {"JOB_STATE_RUNNING", "JOB_STATE_UPDATING"}
+  queued_states = {"JOB_STATE_QUEUED", "JOB_STATE_PENDING"}
+
+  if code == "not_submitted" or not jobs_summary:
+    stage = "not_submitted"
+  elif any(st in running_states for st in states):
+    stage = "running"
+  elif any(st in queued_states for st in states):
+    stage = "queued"
+  elif code == "still_running":
+    stage = "running"
+  elif any(st == "JOB_STATE_PARTIALLY_SUCCEEDED" for st in states) or (
+      any(st in SUCCESS_STATES for st in states)
+      and any(st in FAILURE_STATES for st in states)
+  ):
+    stage = "partial"
+  elif code == "failed" or all(st in FAILURE_STATES for st in states):
+    stage = "failed"
+  elif all(st in SUCCESS_STATES for st in states):
+    if failed_requests > 0 and succeeded_requests == 0:
+      stage = "failed"
+    elif failed_requests > 0:
+      stage = "partial"
+    else:
+      stage = "succeeded"
+  else:
+    # Any unrecognized or transient state (e.g. JOB_STATE_PAUSED,
+    # JOB_STATE_UNSPECIFIED, "") stays active so polling does not stop early.
+    stage = "running"
+
+  active_elapsed = [
+      int(j.get("elapsed_sec") or 0)
+      for j in jobs_summary
+      if str(j.get("state") or "") not in TERMINAL_STATES
+  ]
+  all_elapsed = [int(j.get("elapsed_sec") or 0) for j in jobs_summary]
+  elapsed_sec = (
+      max(active_elapsed)
+      if active_elapsed
+      else (max(all_elapsed) if all_elapsed else 0)
+  )
+
+  shard_urls = [
+      str(j.get("console_url") or "")
+      for j in jobs_summary
+      if j.get("console_url")
+  ]
+  if len(jobs_summary) == 1 and shard_urls:
+    step_console_url = shard_urls[0]
+  elif len(jobs_summary) > 1:
+    step_console_url = build_vertex_batch_list_console_url(project_id) or (
+        shard_urls[0] if shard_urls else ""
+    )
+  else:
+    step_console_url = ""
+
+  if stage == "succeeded":
+    all_processed = bool(jobs_summary) and all(
+        bool(j.get("processed")) for j in jobs_summary
+    )
+    stage_description = (
+        STAGE_DESCRIPTIONS["succeeded"]
+        if all_processed
+        else STAGE_DESCRIPTIONS["succeeded_unpacked_pending"]
+    )
+  else:
+    stage_description = STAGE_DESCRIPTIONS[stage]
+
+  return {
+      "code": code,
+      "stage": stage,
+      "stage_description": stage_description,
+      "console_url": step_console_url,
+      "total_requests": total_requests,
+      "completed_requests": completed_requests,
+      "succeeded_requests": succeeded_requests,
+      "failed_requests": failed_requests,
+      "elapsed_sec": elapsed_sec,
+      "is_active": stage in ("queued", "running"),
+      "jobs": jobs_summary,
+      "errors": errors,
+      "newly_unpacked": newly_unpacked,
+  }
+
+
+def summarize_persisted_batch_state(
+    state: dict[str, Any] | None,
+    project_id: str = "",
+) -> dict[str, Any] | None:
+  """Builds an enriched BatchStepInfo snapshot from persisted GCS batch state.
+
+  Args:
+    state: Persisted batch state dictionary loaded from GCS, or None.
+    project_id: Optional GCP project ID used as an override/fallback when
+      building Vertex AI Cloud Console deep links.
+
+  Returns:
+    Enriched batch step summary dictionary, or None when `state` is empty or
+    contains no submitted jobs.
+  """
+  if not state or not state.get("jobs"):
+    return None
+  jobs_summary: list[dict[str, Any]] = []
+  for jb in state["jobs"]:
+    last_st = str(jb.get("last_state") or "JOB_STATE_PENDING")
+    req_cnt = int(
+        jb.get("request_count") or state.get("unique_batch_requests") or 0
+    )
+    stats = _extract_completion_stats(jb.get("stats"), req_cnt)
+    jobs_summary.append(
+        _build_shard_entry(jb, last_st, req_cnt, stats, project_id=project_id)
+    )
+  if any(
+      str(j.get("state") or "") not in TERMINAL_STATES for j in jobs_summary
+  ):
+    code = "still_running"
+  else:
+    latest_state = str(jobs_summary[-1].get("state") or "")
+    code = "failed" if latest_state in FAILURE_STATES else "ready"
+  return _summarize_batch_step(code, jobs_summary, [], 0, project_id=project_id)
+
+
 def poll_and_unpack_batch_step(
     step_tag: str,
     store: GcsRunStore,
     vertex_client: Any,
     max_workers: int = 32,
+    progress_cb: Callable[[dict[str, Any]], None] | None = None,
+    project_id: str = "",
+    unpack_outputs: bool = True,
 ) -> dict[str, Any]:
-  """Polls Vertex AI Batch jobs for step_tag and unpacks completed shards."""
+  """Polls Vertex AI Batch jobs for step_tag and optionally unpacks shards.
+
+  Args:
+    step_tag: Pipeline step identifier (`step4_upscale` or `step5_generate`).
+    store: Backing GCS run store.
+    vertex_client: Initialized google-genai client, or None when no active jobs
+      require polling.
+    max_workers: Maximum concurrency when downloading and saving outputs.
+    progress_cb: Optional callback receiving progress event dicts (`phase`,
+      `message`, `current`, `total`); passing None disables progress events.
+    project_id: Optional GCP project ID used to build Cloud Console links.
+    unpack_outputs: When True, unpacks newly succeeded shard outputs to GCS;
+      when False, performs a status-only poll without unpacking.
+
+  Returns:
+    Enriched batch step summary dictionary with stage, counts, elapsed time,
+    and per-shard Cloud Console deep links.
+  """
   state_rel = f"state/{step_tag}_batch_state.json"
   state = store.read_json(state_rel)
   if not state or not state.get("jobs"):
-    return {
-        "code": "not_submitted",
-        "jobs": [],
-        "errors": [],
-        "newly_unpacked": 0,
-    }
+    return _summarize_batch_step(
+        "not_submitted", [], [], 0, project_id=project_id
+    )
 
+  before_snapshot = json.dumps(state, sort_keys=True)
   errors: list[str] = []
   jobs_summary: list[dict[str, Any]] = []
 
   for jb in state["jobs"]:
     last_st = jb.get("last_state")
+    req_cnt = int(
+        jb.get("request_count") or state.get("unique_batch_requests") or 0
+    )
     if (jb.get("processed") and last_st in SUCCESS_STATES) or (
         last_st in FAILURE_STATES
     ):
-      jobs_summary.append({
-          "shard": jb.get("shard"),
-          "job_name": jb.get("job_name"),
-          "state": last_st,
-          "processed": bool(jb.get("processed")),
-          "request_count": int(jb.get("request_count") or 0),
-          "stats": jb.get("stats") or {},
-      })
+      cached_stats = _extract_completion_stats(jb.get("stats"), req_cnt)
+      jobs_summary.append(
+          _build_shard_entry(
+              jb,
+              str(last_st or ""),
+              req_cnt,
+              cached_stats,
+              project_id=project_id,
+          )
+      )
       continue
 
     if vertex_client is None:
@@ -185,13 +452,15 @@ def poll_and_unpack_batch_step(
         -1
     ]
     jb["last_state"] = st_str
-    req_cnt = int(
-        jb.get("request_count") or state.get("unique_batch_requests") or 0
-    )
     stats = _extract_completion_stats(
         getattr(job_obj, "completion_stats", None), req_cnt
     )
     jb["stats"] = stats
+    for ts_field in ("create_time", "start_time", "update_time", "end_time"):
+      ts_iso = to_iso_utc(getattr(job_obj, ts_field, None))
+      if ts_iso is not None:
+        jb[ts_field] = ts_iso
+
     err_obj = getattr(job_obj, "error", None)
     if err_obj and getattr(err_obj, "message", None):
       errors.append(str(err_obj.message))
@@ -213,44 +482,53 @@ def poll_and_unpack_batch_step(
     if out_uri:
       jb["resolved_output_uri"] = out_uri
 
-    jobs_summary.append({
-        "shard": jb.get("shard"),
-        "job_name": jb.get("job_name"),
-        "state": st_str,
-        "processed": bool(jb.get("processed")),
-        "request_count": req_cnt,
-        "stats": stats,
-    })
+    jobs_summary.append(
+        _build_shard_entry(jb, st_str, req_cnt, stats, project_id=project_id)
+    )
 
-  if any(jb.get("last_state") in ACTIVE_STATES for jb in state["jobs"]):
-    store.write_json(state_rel, state)
-    return {
-        "code": "still_running",
-        "jobs": jobs_summary,
-        "errors": errors,
-        "newly_unpacked": 0,
-    }
+  def _persist_state_if_changed() -> None:
+    if json.dumps(state, sort_keys=True) != before_snapshot:
+      store.write_json(state_rel, state)
+
+  if any(jb.get("last_state") not in TERMINAL_STATES for jb in state["jobs"]):
+    _persist_state_if_changed()
+    return _summarize_batch_step(
+        "still_running", jobs_summary, errors, 0, project_id=project_id
+    )
 
   # Unpack any newly succeeded shards first so retry/partial-failure jobs never
   # deadlock behind an earlier failed attempt.
-  unprocessed = [
-      jb
-      for jb in state["jobs"]
-      if jb.get("last_state") in SUCCESS_STATES and not jb.get("processed")
-  ]
+  if unpack_outputs:
+    unprocessed = [
+        jb
+        for jb in state["jobs"]
+        if jb.get("last_state") in SUCCESS_STATES and not jb.get("processed")
+    ]
+  else:
+    unprocessed = []
   if not unprocessed:
     latest_state = state["jobs"][-1].get("last_state")
     code = "failed" if latest_state in FAILURE_STATES else "ready"
-    store.write_json(state_rel, state)
-    return {
-        "code": code,
-        "jobs": jobs_summary,
-        "errors": errors,
-        "newly_unpacked": 0,
-    }
+    _persist_state_if_changed()
+    return _summarize_batch_step(
+        code, jobs_summary, errors, 0, project_id=project_id
+    )
 
   newly_unpacked = 0
   new_records: list[dict[str, Any]] = []
+  total_expected = sum(int(jb.get("request_count") or 0) for jb in unprocessed)
+  if progress_cb is not None:
+    progress_cb({
+        "phase": "unpacking_outputs",
+        "message": (
+            f"Unpacking generated images (0/{total_expected})..."
+            if total_expected > 0
+            else "Unpacking generated images..."
+        ),
+        "current": 0,
+        "total": total_expected,
+        "force": True,
+    })
 
   for jb in unprocessed:
     manifest_rel = jb.get("manifest_rel") or state.get("manifest_rel")
@@ -384,6 +662,16 @@ def poll_and_unpack_batch_step(
           new_records.extend(rec_list)
           newly_unpacked += len(rec_list)
         chunk_buf.clear()
+        if progress_cb is not None:
+          denom = max(total_expected, newly_unpacked)
+          progress_cb({
+              "phase": "unpacking_outputs",
+              "message": (
+                  f"Unpacking generated images ({newly_unpacked}/{denom})..."
+              ),
+              "current": newly_unpacked,
+              "total": denom,
+          })
 
       for blob in jsonl_blobs:
         if hasattr(blob, "open"):
@@ -424,14 +712,22 @@ def poll_and_unpack_batch_step(
     if entry["state"] in SUCCESS_STATES:
       entry["processed"] = True
 
+  if progress_cb is not None and newly_unpacked > 0:
+    progress_cb({
+        "phase": "unpacking_outputs",
+        "message": (
+            f"Unpacked {newly_unpacked} generated image(s) to Cloud Storage."
+        ),
+        "current": newly_unpacked,
+        "total": max(total_expected, newly_unpacked),
+        "force": True,
+    })
+
   latest_state = state["jobs"][-1].get("last_state")
   final_code = "failed" if latest_state in FAILURE_STATES else "ready"
-  return {
-      "code": final_code,
-      "jobs": jobs_summary,
-      "errors": errors,
-      "newly_unpacked": newly_unpacked,
-  }
+  return _summarize_batch_step(
+      final_code, jobs_summary, errors, newly_unpacked, project_id=project_id
+  )
 
 
 def export_chunked_zips_to_gcs(
@@ -439,8 +735,23 @@ def export_chunked_zips_to_gcs(
     store: GcsRunStore,
     chunk_size: int = DEFAULT_IMAGES_PER_ZIP,
     max_workers: int = 32,
+    progress_cb: Callable[[dict[str, Any]], None] | None = None,
 ) -> dict[str, Any]:
-  """Packages finalized JPEGs into chunked ZIP_STORED archives in GCS."""
+  """Packages finalized JPEGs into chunked ZIP_STORED archives in GCS.
+
+  Args:
+    ok_records: Successful result records containing `rel_subpath` and
+      `gcs_path`.
+    store: Backing GCS run store.
+    chunk_size: Maximum number of images per ZIP archive part.
+    max_workers: Maximum concurrency when reading finalized JPEGs from GCS.
+    progress_cb: Optional callback receiving progress event dicts (`phase`,
+      `message`, `current`, `total`); passing None disables progress events.
+
+  Returns:
+    Summary dictionary with `zipped_images`, `zip_parts`, `zip_files`, and
+    `rel_to_zip` mapping.
+  """
   rel_to_entry: dict[str, tuple[str, str]] = {}
   for rec in ok_records:
     rel = (rec.get("rel_subpath") or "").lstrip("/")
@@ -484,6 +795,17 @@ def export_chunked_zips_to_gcs(
 
   for part_idx in range(total_parts):
     part_num = part_idx + 1
+    if progress_cb is not None:
+      progress_cb({
+          "phase": "building_zips",
+          "message": (
+              f"Building deliverable ZIP archives ({part_num}/{total_parts})..."
+          ),
+          "current": part_num - 1,
+          "total": total_parts,
+          "force": True,
+      })
+
     part_items = items_sorted[
         part_idx * chunk_size : (part_idx + 1) * chunk_size
     ]
@@ -498,6 +820,17 @@ def export_chunked_zips_to_gcs(
     prev = prior_files.get(zip_filename)
     if prev and prev.get("signature") == shard_sig and store.exists(zip_rel):
       zip_files.append(prev)
+      if progress_cb is not None:
+        progress_cb({
+            "phase": "building_zips",
+            "message": (
+                "Building deliverable ZIP archives"
+                f" ({part_num}/{total_parts})..."
+            ),
+            "current": part_num,
+            "total": total_parts,
+            "force": True,
+        })
       continue
 
     fd, tmp_zip_path = tempfile.mkstemp(
@@ -535,6 +868,17 @@ def export_chunked_zips_to_gcs(
           "size_bytes": size_bytes,
           "signature": shard_sig,
       })
+      if progress_cb is not None:
+        progress_cb({
+            "phase": "building_zips",
+            "message": (
+                "Building deliverable ZIP archives"
+                f" ({part_num}/{total_parts})..."
+            ),
+            "current": part_num,
+            "total": total_parts,
+            "force": True,
+        })
     finally:
       if os.path.exists(tmp_zip_path):
         os.remove(tmp_zip_path)
@@ -637,15 +981,55 @@ def collect_status_and_export(
     catalog_items: list[CatalogItem],
     build_zips: bool = True,
     chunk_size: int = DEFAULT_IMAGES_PER_ZIP,
+    progress_cb: Callable[[dict[str, Any]], None] | None = None,
+    project_id: str = "",
+    unpack_outputs: bool = True,
 ) -> dict[str, Any]:
-  """Polls Vertex AI batch steps, unpacks finished shards, and exports ZIPs."""
+  """Polls Vertex AI batch steps, unpacks finished shards, and exports ZIPs.
+
+  Args:
+    store: Backing GCS run store.
+    vertex_client: Initialized google-genai client, or None when no active jobs
+      require polling.
+    catalog_items: Parsed catalog items used to populate manifest metadata.
+    build_zips: Whether to package successful outputs into chunked ZIPs when no
+      batch jobs are running.
+    chunk_size: Maximum number of images per ZIP part.
+    progress_cb: Optional callback receiving progress event dicts (`phase`,
+      `message`, `current`, `total`); passing None disables progress events.
+    project_id: Optional GCP project ID used to build Cloud Console links.
+    unpack_outputs: When True, unpacks newly succeeded shards into GCS; when
+      False, preserves prior deliverable metadata on read-only status polls.
+
+  Returns:
+    Export and batch status summary dictionary persisted to
+    `state/export_summary.json`.
+  """
+  if progress_cb is not None:
+    progress_cb({
+        "phase": "polling_batch",
+        "message": "Checking Vertex AI Batch job status...",
+        "current": 0,
+        "total": 0,
+    })
   upscale_info = poll_and_unpack_batch_step(
-      "step4_upscale", store, vertex_client
+      "step4_upscale",
+      store,
+      vertex_client,
+      progress_cb=progress_cb,
+      project_id=project_id,
+      unpack_outputs=unpack_outputs,
   )
   generate_info = poll_and_unpack_batch_step(
-      "step5_generate", store, vertex_client
+      "step5_generate",
+      store,
+      vertex_client,
+      progress_cb=progress_cb,
+      project_id=project_id,
+      unpack_outputs=unpack_outputs,
   )
 
+  prior_export = store.read_json("state/export_summary.json", default={}) or {}
   all_records = store.read_jsonl(
       "results/step4_upscale_results.jsonl"
   ) + store.read_jsonl("results/step5_generate_results.jsonl")
@@ -658,37 +1042,88 @@ def collect_status_and_export(
 
   if build_zips and ok_records and not any_running:
     zip_summary = export_chunked_zips_to_gcs(
-        ok_records, store, chunk_size=chunk_size
+        ok_records, store, chunk_size=chunk_size, progress_cb=progress_cb
     )
   else:
-    prior = store.read_json("zips/zips_index.json", default={}) or {}
+    prior_zips = store.read_json("zips/zips_index.json", default={}) or {}
+    prior_export_zips = prior_export.get("zips") or {}
     zip_summary = {
-        "zipped_images": prior.get("zipped_images", 0),
-        "zip_parts": prior.get("zip_parts", 0),
-        "zip_files": prior.get("zip_files", []),
-        "rel_to_zip": prior.get("rel_to_zip", {}),
+        "zipped_images": (
+            prior_zips.get("zipped_images")
+            if prior_zips
+            else prior_export_zips.get("zipped_images", 0)
+        ),
+        "zip_parts": (
+            prior_zips.get("zip_parts")
+            if prior_zips
+            else prior_export_zips.get("zip_parts", 0)
+        ),
+        "zip_files": (
+            prior_zips.get("zip_files")
+            if prior_zips
+            else prior_export_zips.get("zip_files", [])
+        ),
+        "rel_to_zip": prior_zips.get("rel_to_zip", {}),
     }
 
   catalog_by_id = {item.id: item for item in catalog_items}
-  manifest_info = write_manifest_csv(
-      all_records, catalog_by_id, zip_summary.get("rel_to_zip", {}), store
+  prior_manifest = prior_export.get("manifest")
+  rel_to_zip = zip_summary.get("rel_to_zip", {})
+  manifest_digest = short_sha(
+      json.dumps(
+          {"records": all_records, "rel_to_zip": rel_to_zip}, sort_keys=True
+      ),
+      24,
   )
+  manifest_regenerated = False
+  if not unpack_outputs and not all_records:
+    manifest_info = prior_manifest
+  elif (
+      not unpack_outputs
+      and not build_zips
+      and isinstance(prior_manifest, dict)
+      and prior_manifest.get("source_digest") == manifest_digest
+  ):
+    manifest_info = prior_manifest
+  else:
+    manifest_info = write_manifest_csv(
+        all_records, catalog_by_id, rel_to_zip, store
+    )
+    manifest_info["source_digest"] = manifest_digest
+    manifest_regenerated = True
 
-  main_ok = sum(1 for r in ok_records if r.get("step") == "step4_main_upscale")
-  add_ok = sum(1 for r in ok_records if r.get("step") == "step5_additional")
-  life_ok = sum(1 for r in ok_records if r.get("step") == "step5_lifestyle")
+  if (
+      not unpack_outputs
+      and not all_records
+      and isinstance(prior_export.get("counts"), dict)
+  ):
+    counts_dict = prior_export["counts"]
+    total_cost_usd = float(prior_export.get("total_cost_usd", 0.0) or 0.0)
+  else:
+    main_ok = sum(
+        1 for r in ok_records if r.get("step") == "step4_main_upscale"
+    )
+    add_ok = sum(1 for r in ok_records if r.get("step") == "step5_additional")
+    life_ok = sum(1 for r in ok_records if r.get("step") == "step5_lifestyle")
+    counts_dict = {
+        "main_upscaled_ok": main_ok,
+        "additional_ok": add_ok,
+        "lifestyle_ok": life_ok,
+        "total_ok": len(ok_records),
+        "total_failed": len(failed_records),
+    }
+    if manifest_regenerated and isinstance(manifest_info, dict):
+      total_cost_usd = float(manifest_info.get("total_cost_usd", 0.0) or 0.0)
+    else:
+      total_cost_usd = round(
+          sum(float(r.get("cost_usd", 0.0) or 0.0) for r in all_records), 6
+      )
 
   summary = {
       "any_running": any_running,
       "upscale_batch": upscale_info,
       "generate_batch": generate_info,
-      "counts": {
-          "main_upscaled_ok": main_ok,
-          "additional_ok": add_ok,
-          "lifestyle_ok": life_ok,
-          "total_ok": len(ok_records),
-          "total_failed": len(failed_records),
-      },
+      "counts": counts_dict,
       "zips": {
           "zipped_images": zip_summary["zipped_images"],
           "zip_parts": zip_summary["zip_parts"],
@@ -696,7 +1131,7 @@ def collect_status_and_export(
       },
       "manifest": manifest_info,
       "final_images_gcs_prefix": f"{store.gcs_uri('final_images')}/",
-      "total_cost_usd": manifest_info["total_cost_usd"],
+      "total_cost_usd": total_cost_usd,
   }
   store.write_json("state/export_summary.json", summary)
   return summary
