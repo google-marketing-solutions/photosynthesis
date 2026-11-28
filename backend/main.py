@@ -13,6 +13,7 @@
 # limitations under the License.
 """FastAPI Backend-for-Frontend serving the Photosynthesis Web App & API."""
 
+from collections.abc import Callable
 import csv
 from dataclasses import dataclass
 import datetime
@@ -22,7 +23,6 @@ import mimetypes
 import os
 from pathlib import Path
 from typing import Any
-from typing import Callable
 import uuid
 
 from backend.job_runner import JobDispatcher
@@ -48,10 +48,12 @@ from fastapi.responses import StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from photosynthesis import __version__
 from photosynthesis.exporter import collect_status_and_export
+from photosynthesis.exporter import summarize_persisted_batch_state
 from photosynthesis.gcs_store import GcsRunStore
 from photosynthesis.models import CatalogItem
 from photosynthesis.models import MODEL_FLASH_IMAGE
 from photosynthesis.models import MODEL_LANCZOS
+from photosynthesis.models import parse_iso_utc
 from photosynthesis.models import parse_target_size
 from photosynthesis.models import sanitize_csv_cell
 from photosynthesis.models import VALID_FIT_MODES
@@ -73,6 +75,59 @@ logger = logging.getLogger(__name__)
 
 FRONTEND_DIR = Path(__file__).resolve().parent.parent / "frontend"
 SYNC_PROBE_ROW_THRESHOLD = 250
+STALE_WORKER_SECONDS = 15 * 60
+_UNSET = object()
+
+
+def _annotate_stale_worker(
+    worker_status: dict[str, Any] | None,
+    stale_after_sec: int = STALE_WORKER_SECONDS,
+) -> dict[str, Any] | None:
+  """Annotates an active worker status with `is_stale` and `stale_minutes`.
+
+  Args:
+    worker_status: Persisted worker status dictionary from GCS, or None.
+    stale_after_sec: Age threshold in seconds after which a `queued` or
+      `running` worker without updates is considered stale.
+
+  Returns:
+    Copy of `worker_status` with `is_stale` and `stale_minutes` fields, or None
+    when `worker_status` is not a dictionary.
+  """
+  if not isinstance(worker_status, dict):
+    return None
+  enriched = dict(worker_status)
+  if enriched.get("status") not in ("queued", "running"):
+    enriched["is_stale"] = False
+    enriched["stale_minutes"] = 0
+    return enriched
+  raw_ts = str(
+      enriched.get("updated_at") or enriched.get("started_at") or ""
+  ).strip()
+  ts = parse_iso_utc(raw_ts)
+  if ts is None:
+    enriched["is_stale"] = False
+    enriched["stale_minutes"] = 0
+    return enriched
+  age_sec = max(
+      0,
+      int((datetime.datetime.now(datetime.timezone.utc) - ts).total_seconds()),
+  )
+  enriched["is_stale"] = age_sec >= stale_after_sec
+  enriched["stale_minutes"] = age_sec // 60
+  return enriched
+
+
+def _read_batch_workers(store: GcsRunStore) -> dict[str, Any]:
+  """Reads and annotates persisted per-step batch worker status documents."""
+  return {
+      "upscale": _annotate_stale_worker(
+          store.read_json("state/batch_status_upscale.json")
+      ),
+      "generate": _annotate_stale_worker(
+          store.read_json("state/batch_status_generate.json")
+      ),
+  }
 
 
 def _fetch_metadata_value(path: str) -> str:
@@ -333,7 +388,7 @@ def create_app(
     runs = root_store.read_json("runs_index.json", default=[]) or []
     return {"runs": runs}
 
-  async def _load_input_rows(
+  def _load_input_rows(
       file: UploadFile | None,
       sheet_url: str,
       sheet_tab: str,
@@ -342,7 +397,7 @@ def create_app(
       chunks: list[bytes] = []
       total_read = 0
       while True:
-        chunk = await file.read(65536)
+        chunk = file.file.read(65536)
         if not chunk:
           break
         total_read += len(chunk)
@@ -391,12 +446,12 @@ def create_app(
     )
 
   @app.post("/api/validate")
-  async def validate_input(
+  def validate_input(
       file: UploadFile | None = File(default=None),
       sheet_url: str = Form(default=""),
       sheet_tab: str = Form(default=""),
   ) -> dict[str, Any]:
-    rows, source_label, source_meta = await _load_input_rows(
+    rows, source_label, source_meta = _load_input_rows(
         file, sheet_url, sheet_tab
     )
     root_store = app_ctx.get_store("")
@@ -409,7 +464,7 @@ def create_app(
     }
 
   @app.post("/api/runs")
-  async def create_run(
+  def create_run(
       file: UploadFile | None = File(default=None),
       sheet_url: str = Form(default=""),
       sheet_tab: str = Form(default=""),
@@ -441,7 +496,7 @@ def create_app(
           detail=f"generation_model must be one of {VALID_GENERATION_MODELS}.",
       )
 
-    rows, source_label, source_meta = await _load_input_rows(
+    rows, source_label, source_meta = _load_input_rows(
         file, sheet_url, sheet_tab
     )
     root_store = app_ctx.get_store("")
@@ -522,6 +577,21 @@ def create_app(
         },
     )
 
+  def _read_persisted_batch_jobs(
+      store: GcsRunStore,
+      step_tag: str,
+      legacy_fallback_rel: str,
+      preloaded_state: Any = _UNSET,
+  ) -> dict[str, Any] | None:
+    if preloaded_state is _UNSET:
+      primary = store.read_json(f"state/{step_tag}_batch_state.json")
+    else:
+      primary = preloaded_state
+    raw = primary or store.read_json(legacy_fallback_rel)
+    return summarize_persisted_batch_state(
+        raw, project_id=app_ctx.config.project_id
+    )
+
   @app.get("/api/runs/{run_id}")
   def get_run(
       run_id: str,
@@ -536,17 +606,30 @@ def create_app(
           status_code=404, detail=f"Run '{clean_id}' not found."
       )
     catalog = store.read_json("state/catalog.json", default=[]) or []
+    upscale_state = store.read_json("state/step4_upscale_batch_state.json")
+    generate_state = store.read_json("state/step5_generate_batch_state.json")
     return {
         "run": meta,
         "pilot_upscale": store.read_json("state/pilot_upscale.json"),
         "pilot_generate": store.read_json("state/pilot_generate.json"),
-        "upscale_batch_state": store.read_json(
-            "state/step4_upscale_batch_state.json"
+        "upscale_batch_state": upscale_state,
+        "generate_batch_state": generate_state,
+        "upscale_batch_jobs": _read_persisted_batch_jobs(
+            store,
+            "step4_upscale",
+            "state/upscale_batch_jobs.json",
+            preloaded_state=upscale_state,
         ),
-        "generate_batch_state": store.read_json(
-            "state/step5_generate_batch_state.json"
+        "generate_batch_jobs": _read_persisted_batch_jobs(
+            store,
+            "step5_generate",
+            "state/generate_batch_jobs.json",
+            preloaded_state=generate_state,
         ),
-        "worker_status": store.read_json("state/worker_status.json"),
+        "worker_status": _annotate_stale_worker(
+            store.read_json("state/worker_status.json")
+        ),
+        "batch_workers": _read_batch_workers(store),
         "export_summary": store.read_json("state/export_summary.json"),
         "catalog_total": len(catalog),
         "catalog_preview": catalog[offset : offset + limit],
@@ -696,8 +779,42 @@ def create_app(
         check_dns=app_ctx.config.check_dns,
     )
 
+  @app.get("/api/runs/{run_id}/progress")
+  def get_run_progress(
+      run_id: str,
+      include_pilot: int = Query(default=0, ge=0, le=1),
+  ) -> JSONResponse:
+    clean_id = validate_run_id(run_id)
+    store = app_ctx.get_store(clean_id)
+    meta = store.read_json("state/run_meta.json")
+    if not meta:
+      raise HTTPException(
+          status_code=404, detail=f"Run '{clean_id}' not found."
+      )
+    payload: dict[str, Any] = {
+        "run_id": clean_id,
+        "probed": bool(meta.get("probed", False)),
+        "worker_status": _annotate_stale_worker(
+            store.read_json("state/worker_status.json")
+        ),
+        "batch_workers": _read_batch_workers(store),
+        "upscale_batch_jobs": _read_persisted_batch_jobs(
+            store, "step4_upscale", "state/upscale_batch_jobs.json"
+        ),
+        "generate_batch_jobs": _read_persisted_batch_jobs(
+            store, "step5_generate", "state/generate_batch_jobs.json"
+        ),
+    }
+    if include_pilot:
+      payload["pilot_upscale"] = store.read_json("state/pilot_upscale.json")
+      payload["pilot_generate"] = store.read_json("state/pilot_generate.json")
+    return JSONResponse(
+        content=payload,
+        headers={"Cache-Control": "no-store"},
+    )
+
   @app.get("/api/runs/{run_id}/status")
-  def get_run_status(run_id: str) -> dict[str, Any]:
+  def get_run_status(run_id: str) -> JSONResponse:
     clean_id = validate_run_id(run_id)
     store = app_ctx.get_store(clean_id)
     if not store.exists("state/run_meta.json"):
@@ -711,12 +828,23 @@ def create_app(
     ) or store.exists("state/step5_generate_batch_state.json")
     vertex_client = app_ctx.get_vertex_client() if has_vertex_jobs else None
     summary = collect_status_and_export(
-        store, vertex_client, items, build_zips=False
+        store,
+        vertex_client,
+        items,
+        build_zips=False,
+        unpack_outputs=False,
+        project_id=app_ctx.config.project_id,
     )
-    return {
-        "summary": summary,
-        "worker_status": store.read_json("state/worker_status.json"),
-    }
+    return JSONResponse(
+        content={
+            "summary": summary,
+            "worker_status": _annotate_stale_worker(
+                store.read_json("state/worker_status.json")
+            ),
+            "batch_workers": _read_batch_workers(store),
+        },
+        headers={"Cache-Control": "no-store"},
+    )
 
   @app.post("/api/runs/{run_id}/export")
   def trigger_export(

@@ -13,6 +13,8 @@
 # limitations under the License.
 """Integration tests for FastAPI backend security, validation, and E2E API."""
 
+import datetime
+import inspect
 import io
 
 from backend.main import AppConfig
@@ -146,7 +148,7 @@ def test_full_end_to_end_api_workflow(monkeypatch):
   dummy_img = Image.new("RGB", (600, 400), (245, 245, 245))
   monkeypatch.setattr(
       "backend.job_runner.probe_urls_concurrent",
-      lambda urls, existing_cache=None, check_dns=True: {
+      lambda urls, existing_cache=None, check_dns=True, progress_cb=None: {
           u: [600, 400] for u in urls
       },
   )
@@ -228,3 +230,278 @@ def test_full_end_to_end_api_workflow(monkeypatch):
   assert blocked.status_code == 403
   bad_id = client.get("/api/runs/bad!id/status")
   assert bad_id.status_code == 400
+
+
+def test_progress_endpoint_cache_control_and_sync_threadpool_routes(
+    monkeypatch,
+):
+  """Verifies /progress headers, pilot inclusion, and sync POST routes."""
+  dummy_img = Image.new("RGB", (600, 400), (245, 245, 245))
+  monkeypatch.setattr(
+      "backend.job_runner.probe_urls_concurrent",
+      lambda urls, existing_cache=None, check_dns=True, progress_cb=None: {
+          u: [600, 400] for u in urls
+      },
+  )
+  monkeypatch.setattr(
+      "photosynthesis.vertex_runner.download_pil_rgb",
+      lambda url, sess, check_dns=True: dummy_img,
+  )
+
+  client, _, _ = _build_test_client()
+
+  # Verify long-running POST endpoints are synchronous defs (threadpool).
+  post_routes = {
+      r.path: r.endpoint
+      for r in client.app.routes
+      if hasattr(r, "methods") and "POST" in (r.methods or set())
+  }
+  for path in (
+      "/api/runs",
+      "/api/runs/{run_id}/pilot",
+      "/api/runs/{run_id}/export",
+  ):
+    endpoint = post_routes[path]
+    assert not inspect.iscoroutinefunction(endpoint), (
+        f"POST {path} must be a synchronous def so GET /progress is never"
+        " blocked"
+    )
+
+  create_resp = client.post(
+      "/api/runs",
+      files={
+          "file": (
+              "sample.csv",
+              build_sample_csv().encode("utf-8"),
+              "text/csv",
+          )
+      },
+      data={"upscale_model": MODEL_LANCZOS, "auto_probe": "true"},
+  )
+  assert create_resp.status_code == 201
+  run_id = create_resp.json()["run"]["run_id"]
+
+  # Run pilot so pilot_upscale.json exists.
+  pilot_resp = client.post(
+      f"/api/runs/{run_id}/pilot",
+      json={"step": "upscale", "model": MODEL_LANCZOS, "count": 1},
+  )
+  assert pilot_resp.status_code == 200
+
+  # Default /progress excludes pilot payloads and sets Cache-Control: no-store.
+  prog = client.get(f"/api/runs/{run_id}/progress")
+  assert prog.status_code == 200
+  assert prog.headers["Cache-Control"] == "no-store"
+  prog_body = prog.json()
+  assert prog_body["run_id"] == run_id
+  assert prog_body["probed"]
+  assert prog_body["worker_status"]["step"] == "pilot_upscale"
+  assert prog_body["worker_status"]["status"] == "completed"
+  assert "pilot_upscale" not in prog_body
+
+  # include_pilot=1 includes pilot payloads.
+  prog_pilot = client.get(f"/api/runs/{run_id}/progress?include_pilot=1")
+  assert prog_pilot.status_code == 200
+  assert prog_pilot.headers["Cache-Control"] == "no-store"
+  assert prog_pilot.json()["pilot_upscale"]["ok_count"] >= 1
+
+  # /status also sets Cache-Control: no-store and returns enriched stages.
+  st = client.get(f"/api/runs/{run_id}/status")
+  assert st.status_code == 200
+  assert st.headers["Cache-Control"] == "no-store"
+  assert st.json()["summary"]["upscale_batch"]["stage"] == "not_submitted"
+
+
+def test_batch_submission_persists_vertex_console_urls_in_worker_status(
+    monkeypatch,
+):
+  """Verifies batch dispatch records Vertex AI Cloud Console links."""
+  dummy_img = Image.new("RGB", (600, 400), (245, 245, 245))
+  monkeypatch.setattr(
+      "backend.job_runner.probe_urls_concurrent",
+      lambda urls, existing_cache=None, check_dns=True, progress_cb=None: {
+          u: [600, 400] for u in urls
+      },
+  )
+  monkeypatch.setattr(
+      "photosynthesis.vertex_runner.download_pil_rgb",
+      lambda url, sess, check_dns=True: dummy_img,
+  )
+  monkeypatch.setattr(
+      "photosynthesis.gcs_store.download_pil_rgb",
+      lambda url, sess, check_dns=True: dummy_img,
+  )
+
+  client, _, _ = _build_test_client()
+  create_resp = client.post(
+      "/api/runs",
+      files={
+          "file": (
+              "sample.csv",
+              build_sample_csv().encode("utf-8"),
+              "text/csv",
+          )
+      },
+      data={"auto_probe": "true"},
+  )
+  assert create_resp.status_code == 201
+  run_id = create_resp.json()["run"]["run_id"]
+
+  batch_resp = client.post(
+      f"/api/runs/{run_id}/batch",
+      json={"step": "upscale", "confirm": True, "async_job": False},
+  )
+  assert batch_resp.status_code == 200
+  assert "console_url" in batch_resp.json()
+
+  prog = client.get(f"/api/runs/{run_id}/progress")
+  assert prog.status_code == 200
+  ws = prog.json()["worker_status"]
+  assert ws["status"] == "completed"
+  assert len(ws["batch_console_urls"]) == 1
+  assert ws["batch_console_urls"][0]["console_url"] == (
+      "https://console.cloud.google.com/vertex-ai/locations/global/"
+      "batch-predictions/1?project=test-proj"
+  )
+
+
+def test_per_step_batch_persistence_hydration_and_status_preserves_manifest(
+    monkeypatch,
+):
+  """Verifies per-step batch state hydration, manifest preservation, and staleness."""
+  dummy_img = Image.new("RGB", (600, 400), (245, 245, 245))
+  monkeypatch.setattr(
+      "backend.job_runner.probe_urls_concurrent",
+      lambda urls, existing_cache=None, check_dns=True, progress_cb=None: {
+          u: [600, 400] for u in urls
+      },
+  )
+  monkeypatch.setattr(
+      "photosynthesis.vertex_runner.download_pil_rgb",
+      lambda url, sess, check_dns=True: dummy_img,
+  )
+  monkeypatch.setattr(
+      "photosynthesis.gcs_store.download_pil_rgb",
+      lambda url, sess, check_dns=True: dummy_img,
+  )
+
+  client, bucket, vertex = _build_test_client()
+  vertex.batches.get = lambda name: type(
+      "_BatchJob",
+      (),
+      {
+          "name": name,
+          "state": "JOB_STATE_RUNNING",
+          "completion_stats": None,
+          "output_info": None,
+          "error": None,
+      },
+  )()
+
+  create_resp = client.post(
+      "/api/runs",
+      files={
+          "file": (
+              "sample.csv",
+              build_sample_csv().encode("utf-8"),
+              "text/csv",
+          )
+      },
+      data={"auto_probe": "true"},
+  )
+  assert create_resp.status_code == 201
+  run_id = create_resp.json()["run"]["run_id"]
+
+  # Submit Step 2B upscale batch and Step 3B generate batch back-to-back.
+  up_resp = client.post(
+      f"/api/runs/{run_id}/batch",
+      json={"step": "upscale", "confirm": True, "async_job": False},
+  )
+  assert up_resp.status_code == 200
+  gen_resp = client.post(
+      f"/api/runs/{run_id}/batch",
+      json={"step": "generate", "confirm": True, "async_job": False},
+  )
+  assert gen_resp.status_code == 200
+
+  # Verify per-step GCS files are distinct and hydrated by GET /api/runs/{id}.
+  run_detail = client.get(f"/api/runs/{run_id}")
+  assert run_detail.status_code == 200
+  detail_json = run_detail.json()
+  assert detail_json["batch_workers"]["upscale"]["step"] == "submit_upscale"
+  assert detail_json["batch_workers"]["generate"]["step"] == "submit_generate"
+  assert (
+      detail_json["upscale_batch_jobs"]["jobs"][0]["console_url"]
+      == "https://console.cloud.google.com/vertex-ai/locations/global/"
+      "batch-predictions/1?project=test-proj"
+  )
+  assert (
+      detail_json["generate_batch_jobs"]["jobs"][0]["console_url"]
+      == "https://console.cloud.google.com/vertex-ai/locations/global/"
+      "batch-predictions/2?project=test-proj"
+  )
+
+  # Seed an already-exported manifest + zip summary in export_summary.json,
+  # then hit GET /status and verify manifest/zips/counts are preserved.
+  store = GcsRunStore(bucket=bucket, prefix=f"photosynthesis/runs/{run_id}")
+  store.write_json(
+      "state/export_summary.json",
+      {
+          "any_running": True,
+          "counts": {
+              "main_upscaled_ok": 2,
+              "additional_ok": 1,
+              "lifestyle_ok": 1,
+              "total_ok": 4,
+              "total_failed": 0,
+          },
+          "zips": {
+              "zipped_images": 4,
+              "zip_parts": 1,
+              "zip_files": [{
+                  "filename": "images_part_001_of_001.zip",
+                  "rel_path": "zips/images_part_001_of_001.zip",
+                  "image_count": 4,
+                  "size_bytes": 1024,
+              }],
+          },
+          "manifest": {
+              "rel_path": "deliverables/image_manifest_and_cost_report.csv",
+              "row_count": 4,
+              "total_cost_usd": 0.42,
+          },
+          "total_cost_usd": 0.42,
+      },
+  )
+
+  st_resp = client.get(f"/api/runs/{run_id}/status")
+  assert st_resp.status_code == 200
+  st_summary = st_resp.json()["summary"]
+  assert st_summary["upscale_batch"]["stage"] == "running"
+  assert st_summary["generate_batch"]["stage"] == "running"
+  assert st_summary["manifest"]["row_count"] == 4
+  assert st_summary["zips"]["zip_parts"] == 1
+  assert st_summary["counts"]["main_upscaled_ok"] == 2
+  # Updated summary is persisted in GCS for refresh recovery.
+  persisted = store.read_json("state/export_summary.json")
+  assert persisted["upscale_batch"]["stage"] == "running"
+  assert persisted["manifest"]["row_count"] == 4
+
+  # Stale active worker (>15 min old) is annotated with is_stale=True.
+  old_iso = (
+      datetime.datetime.now(datetime.timezone.utc)
+      - datetime.timedelta(minutes=22)
+  ).isoformat()
+  store.write_json(
+      "state/batch_status_upscale.json",
+      {
+          "step": "submit_upscale",
+          "status": "running",
+          "phase": "staging_sources",
+          "started_at": old_iso,
+          "updated_at": old_iso,
+      },
+  )
+  prog_stale = client.get(f"/api/runs/{run_id}/progress").json()
+  assert prog_stale["batch_workers"]["upscale"]["is_stale"]
+  assert prog_stale["batch_workers"]["upscale"]["stale_minutes"] >= 22
