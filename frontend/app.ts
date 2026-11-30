@@ -81,9 +81,49 @@ interface GapAuditSummary {
   readonly profileDistribution: readonly ProfileCount[];
 }
 
+interface RunSourceMeta {
+  readonly type: string;
+  readonly filename: string;
+  readonly sizeBytes: number;
+  readonly rowCount: number;
+  readonly inputArtifactPath: string;
+  readonly sheetId: string;
+  readonly sheetUrl: string;
+  readonly spreadsheetTitle: string;
+  readonly tabName: string;
+  readonly requestedTab: string;
+  readonly availableTabs: readonly string[];
+}
+
+interface ResolvedRunInputBinding {
+  readonly sourceMode: SourceMode;
+  readonly csvFilename: string;
+  readonly csvSizeBytes: number;
+  readonly csvArtifactPath: string;
+  readonly sheetId: string;
+  readonly sheetUrl: string;
+  readonly sheetTab: string;
+  readonly spreadsheetTitle: string;
+  readonly rowCount: number;
+  readonly targetSize: string;
+  readonly fitMode: string;
+  readonly upscaleModel: string;
+  readonly generationModel: string;
+}
+
+interface Step1ConfigSnapshot {
+  readonly targetSize: string;
+  readonly fitMode: string;
+  readonly upscaleModel: string;
+  readonly generationModel: string;
+}
+
 interface RunMetadata {
   readonly runId: string;
+  readonly createdAt: string;
+  readonly updatedAt: string;
   readonly sourceLabel: string;
+  readonly sourceMeta: RunSourceMeta | null;
   readonly targetWidth: number;
   readonly targetHeight: number;
   readonly fitMode: string;
@@ -266,6 +306,7 @@ interface WizardState {
   sourceMode: SourceMode;
   selectedFile: File | null;
   activeRunId: string;
+  activeRunMeta: RunMetadata | null;
   activeStep: number;
   initialUrlHydrated: boolean;
   runLoadVersion: number;
@@ -337,6 +378,20 @@ const STEP4_AUTO_REFRESH_MS = 12000;
 const ELAPSED_TICK_MS = 1000;
 const MAX_DISPLAYED_ISSUES = 100;
 const DEFAULT_PILOT_COUNT = 5;
+const DEFAULT_TARGET_SIZE = '1500x1500';
+const DEFAULT_FIT_MODE = 'pad';
+const DEFAULT_UPSCALE_MODEL = 'gemini-3.1-flash-image';
+const DEFAULT_GENERATION_MODEL = 'gemini-3.1-flash-image';
+const DEFAULT_DROPZONE_TITLE = 'Drop a CSV/TSV file here, or click to browse';
+const DEFAULT_DROPZONE_SUB =
+  'Max 10 MB · UTF-8 CSV/TSV · Required: id, image_link';
+const SHEET_ID_RE = /^[a-zA-Z0-9_-]{15,120}$/;
+const GOOGLE_SHEET_URL_RE =
+  /^https:\/\/docs\.google\.com\/spreadsheets\/d\/([a-zA-Z0-9_-]{15,120})(?:\/edit)?$/;
+const SHEET_URL_INPUT_RE =
+  /^https:\/\/docs\.google\.com\/spreadsheets\/d\/([a-zA-Z0-9_-]{15,120})(?:[/?#].*)?$/;
+const INPUT_ARTIFACT_PATH_RE = /^inputs\/[a-zA-Z0-9._-]+\.(?:csv|tsv)$/;
+const TARGET_SIZE_RE = /^\d+x\d+$/;
 
 const BATCH_STEPPER_LABELS: readonly string[] = [
   'Staging & Upload',
@@ -363,6 +418,7 @@ const wizardState: WizardState = {
   sourceMode: 'csv',
   selectedFile: null,
   activeRunId: '',
+  activeRunMeta: null,
   activeStep: 1,
   initialUrlHydrated: false,
   runLoadVersion: 0,
@@ -615,12 +671,78 @@ function parseGapAuditSummary(
   };
 }
 
+function buildCanonicalSheetUrl(sheetId: string): string {
+  const trimmed = sheetId.trim();
+  if (!SHEET_ID_RE.test(trimmed)) {
+    return '';
+  }
+  return `https://docs.google.com/spreadsheets/d/${trimmed}/edit`;
+}
+
+function sanitizeGoogleSheetUrl(rawUrl: string): string {
+  const trimmed = rawUrl.trim();
+  if (!trimmed || /[\s\u0000-\u001f]/.test(trimmed)) {
+    return '';
+  }
+  const match = GOOGLE_SHEET_URL_RE.exec(trimmed);
+  if (!match?.[1]) {
+    return '';
+  }
+  return `https://docs.google.com/spreadsheets/d/${match[1]}/edit`;
+}
+
+function extractSheetIdFromInput(rawInput: string): string {
+  const trimmed = rawInput.trim();
+  if (!trimmed) return '';
+  if (SHEET_ID_RE.test(trimmed)) return trimmed;
+  const match = SHEET_URL_INPUT_RE.exec(trimmed);
+  return match?.[1] ?? '';
+}
+
+function sanitizeInputArtifactPath(rawPath: string): string {
+  const trimmed = rawPath.trim();
+  if (
+    !trimmed ||
+    trimmed.includes('..') ||
+    !INPUT_ARTIFACT_PATH_RE.test(trimmed)
+  ) {
+    return '';
+  }
+  return trimmed;
+}
+
+function parseSourceMeta(fields: ReadonlyMap<string, unknown>): RunSourceMeta {
+  const sheetId = readString(fields, 'sheet_id').trim();
+  const sheetUrl =
+    sanitizeGoogleSheetUrl(readString(fields, 'sheet_url')) ||
+    buildCanonicalSheetUrl(sheetId);
+  return {
+    type: readString(fields, 'type').trim(),
+    filename: readString(fields, 'filename').trim(),
+    sizeBytes: readNumber(fields, 'size_bytes'),
+    rowCount: readNumber(fields, 'row_count'),
+    inputArtifactPath: sanitizeInputArtifactPath(
+      readString(fields, 'input_artifact_path'),
+    ),
+    sheetId,
+    sheetUrl,
+    spreadsheetTitle: readString(fields, 'spreadsheet_title').trim(),
+    tabName: readString(fields, 'tab_name').trim(),
+    requestedTab: readString(fields, 'requested_tab').trim(),
+    availableTabs: readStringArray(fields, 'available_tabs'),
+  };
+}
+
 function parseRunMetadata(fields: ReadonlyMap<string, unknown>): RunMetadata {
+  const sourceMetaMap = readMapOrNull(fields, 'source_meta');
   const validationMap = readMapOrNull(fields, 'validation');
   const gapsMap = readMapOrNull(fields, 'gaps');
   return {
     runId: readString(fields, 'run_id'),
+    createdAt: readString(fields, 'created_at'),
+    updatedAt: readString(fields, 'updated_at'),
     sourceLabel: readString(fields, 'source_label'),
+    sourceMeta: sourceMetaMap != null ? parseSourceMeta(sourceMetaMap) : null,
     targetWidth: readNumber(fields, 'target_w'),
     targetHeight: readNumber(fields, 'target_h'),
     fitMode: readString(fields, 'fit_mode'),
@@ -631,6 +753,85 @@ function parseRunMetadata(fields: ReadonlyMap<string, unknown>): RunMetadata {
       validationMap != null ? parseValidationSummary(validationMap) : null,
     gaps: gapsMap != null ? parseGapAuditSummary(gapsMap) : null,
   };
+}
+
+function resolveRunInputBinding(runMeta: RunMetadata): ResolvedRunInputBinding {
+  const sm = runMeta.sourceMeta;
+  const isSheet =
+    sm?.type === 'google_sheet' ||
+    (!sm?.type && runMeta.sourceLabel.startsWith('Google Sheet:'));
+  const sourceMode: SourceMode = isSheet ? 'sheet' : 'csv';
+  const fallbackCsvName = runMeta.sourceLabel.startsWith('CSV Upload: ')
+    ? runMeta.sourceLabel.slice('CSV Upload: '.length).trim()
+    : '';
+  const csvFilename = sm?.filename || fallbackCsvName;
+  const sheetId = sm?.sheetId ?? '';
+  const sheetUrl = sm?.sheetUrl || buildCanonicalSheetUrl(sheetId);
+  const sheetTab = sm?.tabName || sm?.requestedTab || '';
+  const targetSize =
+    runMeta.targetWidth > 0 && runMeta.targetHeight > 0
+      ? `${runMeta.targetWidth}x${runMeta.targetHeight}`
+      : DEFAULT_TARGET_SIZE;
+  const rowCount =
+    runMeta.validation?.validRows ||
+    sm?.rowCount ||
+    runMeta.gaps?.totalSkus ||
+    0;
+  return {
+    sourceMode,
+    csvFilename,
+    csvSizeBytes: sm?.sizeBytes ?? 0,
+    csvArtifactPath: sm?.inputArtifactPath ?? '',
+    sheetId,
+    sheetUrl,
+    sheetTab,
+    spreadsheetTitle: sm?.spreadsheetTitle ?? '',
+    rowCount,
+    targetSize,
+    fitMode: runMeta.fitMode || DEFAULT_FIT_MODE,
+    upscaleModel: runMeta.upscaleModel || DEFAULT_UPSCALE_MODEL,
+    generationModel: runMeta.generationModel || DEFAULT_GENERATION_MODEL,
+  };
+}
+
+function hasUnsavedConfigChanges(
+  runMeta: RunMetadata | null,
+  current: Step1ConfigSnapshot,
+): boolean {
+  if (runMeta == null) return false;
+  const bound = resolveRunInputBinding(runMeta);
+  return (
+    current.targetSize !== bound.targetSize ||
+    current.fitMode !== bound.fitMode ||
+    current.upscaleModel !== bound.upscaleModel ||
+    current.generationModel !== bound.generationModel
+  );
+}
+
+function hasModifiedInputSource(
+  runMeta: RunMetadata | null,
+  currentSourceMode: SourceMode,
+  hasSelectedFile: boolean,
+  currentSheetUrl: string,
+  currentSheetTab: string,
+): boolean {
+  if (runMeta == null) return false;
+  const bound = resolveRunInputBinding(runMeta);
+  if (currentSourceMode !== bound.sourceMode) {
+    return true;
+  }
+  if (currentSourceMode === 'csv') {
+    return hasSelectedFile;
+  }
+  const trimmedUrl = currentSheetUrl.trim();
+  const trimmedTab = currentSheetTab.trim();
+  const boundSheetId = bound.sheetId || extractSheetIdFromInput(bound.sheetUrl);
+  const currentSheetId = extractSheetIdFromInput(trimmedUrl);
+  const urlChanged =
+    boundSheetId !== ''
+      ? currentSheetId !== boundSheetId
+      : trimmedUrl !== bound.sheetUrl;
+  return urlChanged || trimmedTab !== bound.sheetTab.trim();
 }
 
 function parsePilotUpscale(
@@ -1028,6 +1229,13 @@ function isCheckboxChecked(id: string): boolean {
   return getInputElement(id)?.checked ?? false;
 }
 
+function setCheckboxChecked(id: string, checked: boolean): void {
+  const node = getInputElement(id);
+  if (node) {
+    node.checked = checked;
+  }
+}
+
 function createEl(
   tag: string,
   attrs: Readonly<Record<string, string>> = {},
@@ -1353,7 +1561,7 @@ function setStep(stepNum: number, refreshStep4 = true): void {
   }
 }
 
-function setSourceMode(mode: SourceMode): void {
+function setSourceMode(mode: SourceMode, notifyBinding = true): void {
   wizardState.sourceMode = mode;
   for (const tab of document.querySelectorAll('.source-tab')) {
     const isActive = tab.getAttribute('data-source') === mode;
@@ -1366,6 +1574,9 @@ function setSourceMode(mode: SourceMode): void {
   document
     .getElementById('source-sheet')
     ?.classList.toggle('hidden', mode !== 'sheet');
+  if (notifyBinding && wizardState.activeRunMeta != null) {
+    syncStep1BindingUi();
+  }
 }
 
 function formatBytes(bytes: number): string {
@@ -1544,7 +1755,12 @@ function buildInputFormData(): FormData | null {
   const formData = new FormData();
   if (wizardState.sourceMode === 'csv') {
     if (!wizardState.selectedFile) {
-      showToast('Please select a CSV or TSV file first.', 'error');
+      showToast(
+        wizardState.activeRunId
+          ? 'Select a new CSV/TSV file to create a new run, or click "Save Run Config" to update settings.'
+          : 'Please select a CSV or TSV file first.',
+        'error',
+      );
       return null;
     }
     formData.append('file', wizardState.selectedFile);
@@ -3187,6 +3403,353 @@ async function pollExportOnce(
   }
 }
 
+function formatShortTimestamp(iso: string): string {
+  const ms = parseTimestampMs(iso);
+  if (ms == null) return '';
+  const dt = new Date(ms);
+  const pad2 = (n: number): string => String(n).padStart(2, '0');
+  return (
+    `${dt.getFullYear()}-${pad2(dt.getMonth() + 1)}-${pad2(dt.getDate())} ` +
+    `${pad2(dt.getHours())}:${pad2(dt.getMinutes())}`
+  );
+}
+
+function setTargetSizeSelectValue(targetSize: string): void {
+  const select = getSelectElement('target-size-select');
+  if (!select) return;
+  for (const option of Array.from(
+    select.querySelectorAll('option[data-custom-size="true"]'),
+  )) {
+    option.remove();
+  }
+  const desired = TARGET_SIZE_RE.test(targetSize)
+    ? targetSize
+    : DEFAULT_TARGET_SIZE;
+  const hasOption = Array.from(select.options).some(
+    (opt) => opt.value === desired,
+  );
+  if (!hasOption) {
+    const customOpt = document.createElement('option');
+    customOpt.value = desired;
+    customOpt.textContent = `${desired} (Saved Run)`;
+    customOpt.setAttribute('data-custom-size', 'true');
+    select.appendChild(customOpt);
+  }
+  select.value = desired;
+}
+
+function readCurrentStep1Config(): Step1ConfigSnapshot {
+  return {
+    targetSize: getControlValue('target-size-select') || DEFAULT_TARGET_SIZE,
+    fitMode: getControlValue('fit-mode-select') || DEFAULT_FIT_MODE,
+    upscaleModel:
+      getControlValue('upscale-model-select') || DEFAULT_UPSCALE_MODEL,
+    generationModel:
+      getControlValue('gen-model-select') || DEFAULT_GENERATION_MODEL,
+  };
+}
+
+function resetDropzoneVisual(): void {
+  document.getElementById('dropzone')?.classList.remove('bound');
+  const titleEl = document.getElementById('csv-dropzone-title');
+  if (titleEl) {
+    titleEl.textContent = DEFAULT_DROPZONE_TITLE;
+  }
+  const subEl = document.getElementById('csv-file-name');
+  if (subEl) {
+    subEl.textContent = DEFAULT_DROPZONE_SUB;
+  }
+}
+
+function resetStep1Form(): void {
+  wizardState.activeRunMeta = null;
+  wizardState.selectedFile = null;
+  const fileInput = getInputElement('csv-file-input');
+  if (fileInput) {
+    fileInput.value = '';
+  }
+  resetDropzoneVisual();
+  setControlValue('sheet-url-input', '');
+  setControlValue('sheet-tab-input', '');
+  setSourceMode('csv', false);
+  setTargetSizeSelectValue(DEFAULT_TARGET_SIZE);
+  setControlValue('fit-mode-select', DEFAULT_FIT_MODE);
+  setControlValue('upscale-model-select', DEFAULT_UPSCALE_MODEL);
+  setControlValue('gen-model-select', DEFAULT_GENERATION_MODEL);
+
+  setControlValue('pilot-count-input', String(DEFAULT_PILOT_COUNT));
+  setControlValue('pilot-upscale-model', DEFAULT_UPSCALE_MODEL);
+  setControlValue('pilot-gen-model', DEFAULT_GENERATION_MODEL);
+  setControlValue('pilot-fit-mode', DEFAULT_FIT_MODE);
+  setControlValue('batch-upscale-model', DEFAULT_UPSCALE_MODEL);
+  setControlValue('batch-upscale-scope', 'all');
+  setCheckboxChecked('batch-upscale-retry', false);
+  setCheckboxChecked('batch-upscale-force', false);
+  setControlValue('batch-gen-model', DEFAULT_GENERATION_MODEL);
+  setCheckboxChecked('batch-gen-lifestyle', true);
+  setCheckboxChecked('batch-gen-additional', true);
+  setCheckboxChecked('batch-gen-retry', false);
+  setCheckboxChecked('batch-gen-force', false);
+
+  syncStep1BindingUi();
+}
+
+function createGoogleSheetLink(
+  rawUrl: string,
+  label: string,
+  className = 'btn btn-secondary btn-sm',
+): HTMLAnchorElement | null {
+  const safeUrl = sanitizeGoogleSheetUrl(rawUrl);
+  if (!safeUrl) return null;
+  const link = document.createElement('a');
+  link.href = safeUrl;
+  link.target = '_blank';
+  link.rel = 'noopener noreferrer';
+  link.className = className;
+  link.textContent = label;
+  return link;
+}
+
+function syncStep1BindingUi(): void {
+  const banner = document.getElementById('bound-run-banner');
+  const saveBtn = getButtonElement('save-run-config-btn');
+  const createBtn = getButtonElement('create-run-btn');
+  const runMeta = wizardState.activeRunMeta;
+
+  if (runMeta == null || !wizardState.activeRunId) {
+    if (banner) {
+      banner.classList.add('hidden');
+      banner.classList.remove('dirty');
+      banner.replaceChildren();
+    }
+    if (saveBtn) {
+      saveBtn.classList.add('hidden');
+      saveBtn.disabled = true;
+      saveBtn.textContent = 'Save Run Config';
+    }
+    if (createBtn && !createBtn.disabled) {
+      createBtn.textContent = 'Validate & Probe Catalog';
+      createBtn.classList.add('btn-primary');
+      createBtn.classList.remove('btn-secondary');
+    }
+    return;
+  }
+
+  const binding = resolveRunInputBinding(runMeta);
+  const configDirty = hasUnsavedConfigChanges(
+    runMeta,
+    readCurrentStep1Config(),
+  );
+  const sourceModified = hasModifiedInputSource(
+    runMeta,
+    wizardState.sourceMode,
+    wizardState.selectedFile != null,
+    getControlValue('sheet-url-input'),
+    getControlValue('sheet-tab-input'),
+  );
+
+  if (banner) {
+    banner.classList.remove('hidden');
+    banner.classList.toggle('dirty', configDirty || sourceModified);
+    banner.replaceChildren();
+
+    const info = createEl('div', {className: 'bound-run-info'});
+    const head = createEl('div', {className: 'bound-run-head'});
+    head.appendChild(
+      createEl('span', {className: 'pill pill-info'}, 'BOUND TO RUN'),
+    );
+    head.appendChild(createEl('strong', {}, runMeta.runId));
+    if (configDirty) {
+      head.appendChild(
+        createEl(
+          'span',
+          {className: 'pill pill-warn'},
+          'Unsaved config changes',
+        ),
+      );
+    } else if (sourceModified) {
+      head.appendChild(
+        createEl(
+          'span',
+          {className: 'pill pill-warn'},
+          'New catalog source staged',
+        ),
+      );
+    } else {
+      head.appendChild(createEl('span', {className: 'pill pill-ok'}, 'Saved'));
+    }
+    info.appendChild(head);
+
+    const metaParts: string[] = [];
+    if (runMeta.sourceLabel) {
+      metaParts.push(runMeta.sourceLabel);
+    }
+    if (binding.rowCount > 0) {
+      metaParts.push(`${binding.rowCount} SKU(s)`);
+    }
+    const createdLabel = formatShortTimestamp(runMeta.createdAt);
+    if (createdLabel) {
+      metaParts.push(`Created ${createdLabel}`);
+    }
+    if (configDirty) {
+      metaParts.push(
+        'Click "Save Run Config" to persist settings to this run.',
+      );
+    } else if (sourceModified) {
+      metaParts.push(
+        'Click "Create New Run & Probe" to start a new run from this input.',
+      );
+    }
+    info.appendChild(
+      createEl('div', {className: 'bound-run-meta'}, metaParts.join(' · ')),
+    );
+    banner.appendChild(info);
+
+    const actions = createEl('div', {className: 'bound-run-actions'});
+    if (binding.sourceMode === 'sheet' && binding.sheetUrl) {
+      const sheetLink = createGoogleSheetLink(
+        binding.sheetUrl,
+        'Open Google Sheet ↗',
+      );
+      if (sheetLink) {
+        actions.appendChild(sheetLink);
+      }
+    } else if (binding.sourceMode === 'csv' && binding.csvArtifactPath) {
+      actions.appendChild(
+        createDownloadLink(
+          `/api/runs/${encodeURIComponent(runMeta.runId)}/artifact/${
+            binding.csvArtifactPath
+          }`,
+          'btn btn-secondary btn-sm',
+          'Download Saved CSV',
+        ),
+      );
+    }
+    const newRunBtn = createEl(
+      'button',
+      {type: 'button', className: 'btn btn-ghost btn-sm'},
+      '+ New Run',
+    );
+    newRunBtn.addEventListener('click', () => {
+      const select = getSelectElement('run-select');
+      if (select) {
+        select.value = '';
+      }
+      void loadRun('');
+    });
+    actions.appendChild(newRunBtn);
+    banner.appendChild(actions);
+  }
+
+  if (saveBtn) {
+    saveBtn.classList.remove('hidden');
+    saveBtn.disabled = !configDirty;
+    saveBtn.textContent = configDirty ? 'Save Run Config' : 'Config Saved';
+    saveBtn.classList.toggle('btn-primary', configDirty);
+    saveBtn.classList.toggle('btn-secondary', !configDirty);
+  }
+
+  if (createBtn && !createBtn.disabled) {
+    createBtn.textContent = 'Create New Run & Probe';
+    const prioritizeSave = configDirty && !sourceModified;
+    createBtn.classList.toggle('btn-primary', !prioritizeSave);
+    createBtn.classList.toggle('btn-secondary', prioritizeSave);
+  }
+}
+
+function hydrateStep1FromRun(runMeta: RunMetadata): void {
+  wizardState.activeRunMeta = runMeta;
+  wizardState.selectedFile = null;
+  const fileInput = getInputElement('csv-file-input');
+  if (fileInput) {
+    fileInput.value = '';
+  }
+
+  const binding = resolveRunInputBinding(runMeta);
+  setSourceMode(binding.sourceMode, false);
+
+  if (binding.sourceMode === 'sheet') {
+    resetDropzoneVisual();
+    setControlValue('sheet-url-input', binding.sheetUrl);
+    setControlValue('sheet-tab-input', binding.sheetTab);
+  } else {
+    setControlValue('sheet-url-input', '');
+    setControlValue('sheet-tab-input', '');
+    document.getElementById('dropzone')?.classList.add('bound');
+    const titleEl = document.getElementById('csv-dropzone-title');
+    if (titleEl) {
+      titleEl.textContent = binding.csvFilename
+        ? `Saved Input File: ${binding.csvFilename}`
+        : 'Saved CSV/TSV Catalog Bound to Run';
+    }
+    const subParts: string[] = [];
+    if (binding.csvSizeBytes > 0) {
+      subParts.push(formatBytes(binding.csvSizeBytes));
+    }
+    if (binding.rowCount > 0) {
+      subParts.push(`${binding.rowCount} valid SKU(s) bound to this run`);
+    }
+    subParts.push('Drop or click to choose a new file for a new run');
+    const subEl = document.getElementById('csv-file-name');
+    if (subEl) {
+      subEl.textContent = subParts.join(' · ');
+    }
+  }
+
+  setTargetSizeSelectValue(binding.targetSize);
+  setControlValue('fit-mode-select', binding.fitMode);
+  setControlValue('upscale-model-select', binding.upscaleModel);
+  setControlValue('gen-model-select', binding.generationModel);
+
+  syncStep1BindingUi();
+}
+
+async function handleSaveRunConfig(): Promise<void> {
+  const runId = wizardState.activeRunId;
+  if (!runId) return;
+  const saveBtn = getButtonElement('save-run-config-btn');
+  if (saveBtn) {
+    saveBtn.disabled = true;
+    saveBtn.textContent = 'Saving...';
+  }
+  const current = readCurrentStep1Config();
+  let payload: Map<string, unknown>;
+  try {
+    payload = await apiFetch(`/api/runs/${encodeURIComponent(runId)}/config`, {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({
+        target_size: current.targetSize,
+        fit_mode: current.fitMode,
+        upscale_model: current.upscaleModel,
+        generation_model: current.generationModel,
+      }),
+    });
+  } catch (err) {
+    showToast(`Failed saving config: ${readErrorMessage(err)}`, 'error');
+    syncStep1BindingUi();
+    return;
+  }
+  if (wizardState.activeRunId !== runId) return;
+  const runMap = readMapOrNull(payload, 'run');
+  if (runMap != null) {
+    const updatedRun = parseRunMetadata(runMap);
+    wizardState.activeRunMeta = updatedRun;
+    setControlValue('pilot-upscale-model', updatedRun.upscaleModel);
+    setControlValue('pilot-gen-model', updatedRun.generationModel);
+    setControlValue('pilot-fit-mode', updatedRun.fitMode);
+    setControlValue('batch-upscale-model', updatedRun.upscaleModel);
+    setControlValue('batch-gen-model', updatedRun.generationModel);
+    renderGaps(updatedRun);
+  }
+  syncStep1BindingUi();
+  const runs = await fetchRunsOrEmpty();
+  if (wizardState.activeRunId === runId) {
+    renderRunSelector(runs);
+  }
+  showToast(`Saved configuration to ${runId}.`, 'success');
+}
+
 async function loadRun(runId: string): Promise<void> {
   clearAllTimers();
   wizardState.autoRefreshUserDisabled = false;
@@ -3200,6 +3763,7 @@ async function loadRun(runId: string): Promise<void> {
 
   if (!runId) {
     resetRunPanels();
+    resetStep1Form();
     return;
   }
   let payload: Map<string, unknown>;
@@ -3209,6 +3773,8 @@ async function loadRun(runId: string): Promise<void> {
     if (loadVersion === wizardState.runLoadVersion) {
       wizardState.activeRunId = '';
       syncUrlState();
+      resetRunPanels();
+      resetStep1Form();
     }
     showToast(`Failed loading run: ${readErrorMessage(err)}`, 'error');
     return;
@@ -3218,11 +3784,14 @@ async function loadRun(runId: string): Promise<void> {
   if (detail == null) {
     wizardState.activeRunId = '';
     syncUrlState();
+    resetRunPanels();
+    resetStep1Form();
     return;
   }
   resetRunPanels();
 
   const runMeta = detail.run;
+  hydrateStep1FromRun(runMeta);
   setControlValue('pilot-upscale-model', runMeta.upscaleModel);
   setControlValue('pilot-gen-model', runMeta.generationModel);
   setControlValue('pilot-fit-mode', runMeta.fitMode);
@@ -3475,8 +4044,8 @@ async function handleCreateRun(): Promise<void> {
   } finally {
     if (button) {
       button.disabled = false;
-      button.textContent = 'Validate & Probe Catalog';
     }
+    syncStep1BindingUi();
   }
 }
 
@@ -3903,9 +4472,17 @@ function promptGenerateBatch(): void {
 
 function setSelectedFile(file: File): void {
   wizardState.selectedFile = file;
+  document.getElementById('dropzone')?.classList.remove('bound');
+  const titleEl = document.getElementById('csv-dropzone-title');
+  if (titleEl) {
+    titleEl.textContent = 'Selected File Ready to Upload';
+  }
   const label = document.getElementById('csv-file-name');
   if (label) {
     label.textContent = `${file.name} (${formatBytes(file.size)})`;
+  }
+  if (wizardState.activeRunMeta != null) {
+    syncStep1BindingUi();
   }
 }
 
@@ -3976,9 +4553,33 @@ function bindEvents(): void {
     ?.addEventListener('click', () => {
       void handleValidateOnly();
     });
+  document
+    .getElementById('save-run-config-btn')
+    ?.addEventListener('click', () => {
+      void handleSaveRunConfig();
+    });
   document.getElementById('create-run-btn')?.addEventListener('click', () => {
     void handleCreateRun();
   });
+  for (const configId of [
+    'target-size-select',
+    'fit-mode-select',
+    'upscale-model-select',
+    'gen-model-select',
+  ]) {
+    document.getElementById(configId)?.addEventListener('change', () => {
+      if (wizardState.activeRunMeta != null) {
+        syncStep1BindingUi();
+      }
+    });
+  }
+  for (const sheetInputId of ['sheet-url-input', 'sheet-tab-input']) {
+    document.getElementById(sheetInputId)?.addEventListener('input', () => {
+      if (wizardState.activeRunMeta != null) {
+        syncStep1BindingUi();
+      }
+    });
+  }
   document.getElementById('preflight-btn')?.addEventListener('click', () => {
     void handlePreflightCheck();
   });
@@ -4062,14 +4663,19 @@ export const TEST_ONLY = {
   batchCodeToPillClass,
   batchStageToMeta,
   buildBatchConsoleUrlsFromStep,
+  buildCanonicalSheetUrl,
   buildUpdatedUrlSearch,
   buildWorkerConsoleLinks,
   clearAllTimers,
   clearBatchStageTimer,
   computeBatchStepperStates,
+  extractSheetIdFromInput,
   formatBytes,
   formatClockTime,
   formatDuration,
+  formatShortTimestamp,
+  hasModifiedInputSource,
+  hasUnsavedConfigChanges,
   mergeExportSummaryWithPersistedJobs,
   parseBatchWorkers,
   parseExportSummary,
@@ -4080,15 +4686,20 @@ export const TEST_ONLY = {
   parseProgressResponse,
   parseRunDetail,
   parseRunList,
+  parseRunMetadata,
   parseSchemaColumns,
   parseServerConfig,
+  parseSourceMeta,
   parseTimestampMs,
   parseUrlRunAndStep,
   parseValidationSummary,
   parseWorkerStatus,
   phaseToLabel,
   readErrorMessage,
+  resolveRunInputBinding,
   sanitizeConsoleUrl,
+  sanitizeGoogleSheetUrl,
+  sanitizeInputArtifactPath,
   scheduleBatchStagePoll,
   toFieldMap,
   wizardState,

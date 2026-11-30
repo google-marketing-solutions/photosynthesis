@@ -31,6 +31,7 @@ MAX_CSV_UPLOAD_BYTES = 10 * 1024 * 1024  # 10 MB upload limit.
 ALLOWED_UPLOAD_EXTENSIONS = frozenset({".csv", ".tsv"})
 RUN_ID_RE = re.compile(r"^[a-zA-Z0-9_-]{4,64}$")
 ALLOWED_ARTIFACT_PREFIXES = (
+    "inputs/",
     "pilot_qa/",
     "zips/",
     "deliverables/",

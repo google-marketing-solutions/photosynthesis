@@ -365,6 +365,56 @@ code {
   background: var(--info-bg);
 }
 
+.dropzone.bound {
+  border-style: solid;
+  border-color: #a9c7f8;
+  background: #f8fbff;
+}
+
+.bound-run-banner {
+  background: #f4f8ff;
+  border: 1px solid #c6dafc;
+  border-radius: 10px;
+  padding: 11px 14px;
+  margin-bottom: 14px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.bound-run-banner.dirty {
+  background: #fffbeb;
+  border-color: #f3d285;
+}
+
+.bound-run-info {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+
+.bound-run-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.bound-run-meta {
+  font-size: 12.5px;
+  color: var(--muted);
+}
+
+.bound-run-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
 .dropzone-title {
   font-weight: 700;
   font-size: 15px;

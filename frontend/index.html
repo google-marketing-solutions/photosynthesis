@@ -78,6 +78,8 @@
           </div>
         </div>
 
+        <div id="bound-run-banner" class="bound-run-banner hidden" aria-live="polite"></div>
+
         <div id="schema-drawer" class="drawer hidden">
           <div class="drawer-head">
             <strong>Input Column Specification</strong>
@@ -106,7 +108,7 @@
         <div id="source-csv" class="source-pane active">
           <label id="dropzone" class="dropzone" for="csv-file-input">
             <input type="file" id="csv-file-input" accept=".csv,.tsv" class="sr-only">
-            <div class="dropzone-title">Drop a CSV/TSV file here, or click to browse</div>
+            <div id="csv-dropzone-title" class="dropzone-title">Drop a CSV/TSV file here, or click to browse</div>
             <div id="csv-file-name" class="dropzone-sub">Max 10 MB &middot; UTF-8 CSV/TSV &middot; Required: id, image_link</div>
           </label>
         </div>
@@ -166,6 +168,7 @@
 
         <div class="action-bar">
           <button type="button" id="validate-only-btn" class="btn btn-secondary">Validate Schema Only</button>
+          <button type="button" id="save-run-config-btn" class="btn btn-secondary hidden">Save Run Config</button>
           <button type="button" id="create-run-btn" class="btn btn-primary">Validate &amp; Probe Catalog</button>
         </div>
       </div>

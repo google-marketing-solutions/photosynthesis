@@ -17,6 +17,7 @@ from collections.abc import Callable
 import csv
 from dataclasses import dataclass
 import datetime
+import hashlib
 import io
 import logging
 import mimetypes
@@ -34,6 +35,7 @@ from backend.security import validate_artifact_download_path
 from backend.security import validate_csv_upload
 from backend.security import validate_run_id
 from backend.sheets_client import read_google_sheet
+from backend.sheets_client import SHEET_ID_RE
 from backend.sheets_client import SheetsAccessError
 from fastapi import FastAPI
 from fastapi import File
@@ -65,6 +67,7 @@ from photosynthesis.schema import parse_csv_bytes
 from photosynthesis.schema import SCHEMA_SPEC
 from photosynthesis.schema import validate_and_normalize_rows
 from photosynthesis.taxonomy import load_public_gpc_taxonomy
+from photosynthesis.vertex_runner import compute_catalog_gaps
 from photosynthesis.vertex_runner import create_vertex_client
 from photosynthesis.vertex_runner import preflight_check_models
 from pydantic import BaseModel
@@ -222,6 +225,42 @@ class ExportRequest(BaseModel):
   async_job: bool = False
 
 
+class RunConfigUpdateRequest(BaseModel):
+  """Request body for updating Step 1 configuration bound to an existing run.
+
+  Attributes:
+    target_size: Target output canvas dimensions formatted as `"WxH"` (e.g.,
+      `"1500x1500"`).
+    fit_mode: Aspect-ratio handling strategy (`"pad"` or `"crop"`).
+    upscale_model: Model identifier used for Step 2/3 image upscaling.
+    generation_model: Model identifier used for Step 2/3 lifestyle generation.
+  """
+
+  target_size: str = Field(..., min_length=3, max_length=32)
+  fit_mode: str = Field(..., pattern="^(pad|crop)$")
+  upscale_model: str = Field(..., min_length=1, max_length=128)
+  generation_model: str = Field(..., min_length=1, max_length=128)
+
+
+@dataclass(frozen=True)
+class _LoadedCatalogInput:
+  """Validated catalog rows and source metadata loaded from CSV or Sheets."""
+
+  rows: list[dict[str, str]]
+  source_label: str
+  source_meta: dict[str, Any]
+  raw_upload_bytes: bytes | None = None
+  raw_upload_ext: str = ""
+
+
+def _canonical_sheet_url(sheet_id: str) -> str:
+  """Returns a validated canonical Google Sheets URL for a spreadsheet ID."""
+  clean_id = (sheet_id or "").strip()
+  if not clean_id or not SHEET_ID_RE.fullmatch(clean_id):
+    return ""
+  return f"https://docs.google.com/spreadsheets/d/{clean_id}/edit"
+
+
 class AppContext:
   """Dependency container supporting live GCP services and hermetic tests."""
 
@@ -295,13 +334,108 @@ def _utc_now_iso() -> str:
 
 
 def _record_run_in_index(
-    root_store: GcsRunStore, entry: dict[str, Any]
+    root_store: GcsRunStore,
+    entry: dict[str, Any],
+    *,
+    preserve_order: bool = False,
 ) -> None:
   """Prepends or updates a run entry in runs_index.json (keeps last 50)."""
   index = root_store.read_json("runs_index.json", default=[]) or []
+  if preserve_order:
+    updated: list[dict[str, Any]] = []
+    replaced = False
+    for existing in index:
+      if existing.get("run_id") == entry["run_id"]:
+        updated.append(entry)
+        replaced = True
+      else:
+        updated.append(existing)
+    if not replaced:
+      updated.insert(0, entry)
+    root_store.write_json("runs_index.json", updated[:50])
+    return
   filtered = [r for r in index if r.get("run_id") != entry["run_id"]]
   filtered.insert(0, entry)
   root_store.write_json("runs_index.json", filtered[:50])
+
+
+def _validate_run_config(
+    target_size: str,
+    fit_mode: str,
+    upscale_model: str,
+    generation_model: str,
+) -> tuple[int, int]:
+  """Validates Step 1 run config params and returns (target_w, target_h)."""
+  try:
+    target_w, target_h = parse_target_size(target_size)
+  except ValueError as exc:
+    raise HTTPException(status_code=400, detail=str(exc)) from exc
+  if fit_mode not in VALID_FIT_MODES:
+    raise HTTPException(
+        status_code=400,
+        detail=f"fit_mode must be one of {VALID_FIT_MODES}.",
+    )
+  if upscale_model not in VALID_UPSCALE_MODELS:
+    raise HTTPException(
+        status_code=400,
+        detail=f"upscale_model must be one of {VALID_UPSCALE_MODELS}.",
+    )
+  if generation_model not in VALID_GENERATION_MODELS:
+    raise HTTPException(
+        status_code=400,
+        detail=f"generation_model must be one of {VALID_GENERATION_MODELS}.",
+    )
+  return target_w, target_h
+
+
+def _build_run_index_entry(run_meta: dict[str, Any]) -> dict[str, Any]:
+  """Builds a summary dictionary for runs_index.json from persisted run_meta."""
+  val = run_meta.get("validation") or {}
+  source_meta = run_meta.get("source_meta") or {}
+  raw_valid_rows = val.get("valid_rows")
+  if raw_valid_rows is None:
+    raw_valid_rows = (run_meta.get("gaps") or {}).get("total_skus") or 0
+  return {
+      "run_id": run_meta["run_id"],
+      "created_at": (
+          run_meta.get("created_at") or run_meta.get("updated_at", "")
+      ),
+      "source_label": run_meta.get("source_label") or "",
+      "source_type": source_meta.get("type", ""),
+      "valid_rows": int(raw_valid_rows),
+      "target_size": f"{run_meta['target_w']}x{run_meta['target_h']}",
+      "fit_mode": run_meta["fit_mode"],
+      "upscale_model": run_meta["upscale_model"],
+      "generation_model": run_meta["generation_model"],
+  }
+
+
+def _recompute_probed_gaps(store: GcsRunStore, meta: dict[str, Any]) -> None:
+  """Recomputes gap counts and cost estimates using cached source dimensions."""
+  if not meta.get("probed"):
+    return
+  raw_cat = store.read_json("state/catalog.json", default=[]) or []
+  if not raw_cat:
+    return
+  items = [CatalogItem.from_dict(c) for c in raw_cat]
+  cached_dims = (
+      store.read_json("cache/url_dimensions_cache.json", default={}) or {}
+  )
+  dims_map: dict[str, list[int] | None] = dict(cached_dims)
+  for item in items:
+    if item.image_link and item.image_link not in dims_map and item.src_dims:
+      dims_map[item.image_link] = list(item.src_dims)
+  meta["gaps"] = compute_catalog_gaps(
+      items,
+      dims_map,
+      target_w=int(meta["target_w"]),
+      target_h=int(meta["target_h"]),
+      run_upscale=bool(meta.get("run_upscale", True)),
+      run_generate=bool(meta.get("run_generate", True)),
+      upscale_model=str(meta["upscale_model"]),
+      generation_model=str(meta["generation_model"]),
+  )
+  store.write_json("state/catalog.json", [it.to_dict() for it in items])
 
 
 def create_app(
@@ -392,7 +526,7 @@ def create_app(
       file: UploadFile | None,
       sheet_url: str,
       sheet_tab: str,
-  ) -> tuple[list[dict[str, str]], str, dict[str, Any]]:
+  ) -> _LoadedCatalogInput:
     if file is not None and file.filename:
       chunks: list[bytes] = []
       total_read = 0
@@ -416,17 +550,28 @@ def create_app(
         rows = parse_csv_bytes(content)
       except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
-      return (
-          rows,
-          f"CSV Upload: {os.path.basename(file.filename)}",
-          {"type": "csv", "filename": os.path.basename(file.filename)},
+      safe_filename = os.path.basename(file.filename.replace("\\", "/")).strip()
+      _, ext = os.path.splitext(safe_filename.lower())
+      return _LoadedCatalogInput(
+          rows=rows,
+          source_label=f"CSV Upload: {safe_filename}",
+          source_meta={
+              "type": "csv",
+              "filename": safe_filename,
+              "size_bytes": len(content),
+              "row_count": len(rows),
+          },
+          raw_upload_bytes=content,
+          raw_upload_ext=ext,
       )
 
     if sheet_url.strip():
+      raw_sheet_url = sheet_url.strip()
+      requested_tab = sheet_tab.strip()
       try:
         rows, sheet_meta = app_ctx.sheets_reader(
-            sheet_url.strip(),
-            tab_name=sheet_tab.strip(),
+            raw_sheet_url,
+            tab_name=requested_tab,
             service_account_email=app_ctx.config.service_account_email,
         )
       except SheetsAccessError as exc:
@@ -434,11 +579,27 @@ def create_app(
             status_code=400,
             detail=exc.to_dict(),
         ) from exc
+      sheet_id = str(sheet_meta.get("sheet_id") or "").strip()
+      canonical_url = _canonical_sheet_url(sheet_id)
+      resolved_tab = str(sheet_meta.get("tab_name") or requested_tab).strip()
       label = (
           f"Google Sheet: {sheet_meta.get('spreadsheet_title', '')} ->"
-          f" {sheet_meta.get('tab_name', '')}"
+          f" {resolved_tab}"
       )
-      return rows, label, {"type": "google_sheet", **sheet_meta}
+      meta_out: dict[str, Any] = {
+          "type": "google_sheet",
+          **sheet_meta,
+          "tab_name": resolved_tab,
+          "requested_tab": requested_tab,
+          "row_count": len(rows),
+      }
+      if canonical_url:
+        meta_out["sheet_url"] = canonical_url
+      return _LoadedCatalogInput(
+          rows=rows,
+          source_label=label,
+          source_meta=meta_out,
+      )
 
     raise HTTPException(
         status_code=400,
@@ -451,15 +612,13 @@ def create_app(
       sheet_url: str = Form(default=""),
       sheet_tab: str = Form(default=""),
   ) -> dict[str, Any]:
-    rows, source_label, source_meta = _load_input_rows(
-        file, sheet_url, sheet_tab
-    )
+    loaded = _load_input_rows(file, sheet_url, sheet_tab)
     root_store = app_ctx.get_store("")
     gpc_map = app_ctx.load_taxonomy(root_store)
-    report = validate_and_normalize_rows(rows, gpc_map=gpc_map)
+    report = validate_and_normalize_rows(loaded.rows, gpc_map=gpc_map)
     return {
-        "source_label": source_label,
-        "source_meta": source_meta,
+        "source_label": loaded.source_label,
+        "source_meta": loaded.source_meta,
         "validation": report.to_summary_dict(),
     }
 
@@ -476,32 +635,14 @@ def create_app(
       run_generate: bool = Form(default=True),
       auto_probe: bool = Form(default=True),
   ) -> JSONResponse:
-    try:
-      target_w, target_h = parse_target_size(target_size)
-    except ValueError as exc:
-      raise HTTPException(status_code=400, detail=str(exc)) from exc
-    if fit_mode not in VALID_FIT_MODES:
-      raise HTTPException(
-          status_code=400,
-          detail=f"fit_mode must be one of {VALID_FIT_MODES}.",
-      )
-    if upscale_model not in VALID_UPSCALE_MODELS:
-      raise HTTPException(
-          status_code=400,
-          detail=f"upscale_model must be one of {VALID_UPSCALE_MODELS}.",
-      )
-    if generation_model not in VALID_GENERATION_MODELS:
-      raise HTTPException(
-          status_code=400,
-          detail=f"generation_model must be one of {VALID_GENERATION_MODELS}.",
-      )
-
-    rows, source_label, source_meta = _load_input_rows(
-        file, sheet_url, sheet_tab
+    target_w, target_h = _validate_run_config(
+        target_size, fit_mode, upscale_model, generation_model
     )
+
+    loaded = _load_input_rows(file, sheet_url, sheet_tab)
     root_store = app_ctx.get_store("")
     gpc_map = app_ctx.load_taxonomy(root_store)
-    report = validate_and_normalize_rows(rows, gpc_map=gpc_map)
+    report = validate_and_normalize_rows(loaded.rows, gpc_map=gpc_map)
     val_summary = report.to_summary_dict()
     if not report.valid:
       return JSONResponse(
@@ -511,7 +652,7 @@ def create_app(
                   "Input validation failed. Fix the blocking errors below and"
                   " retry."
               ),
-              "source_label": source_label,
+              "source_label": loaded.source_label,
               "validation": val_summary,
           },
       )
@@ -521,6 +662,27 @@ def create_app(
         f"{uuid.uuid4().hex[:6]}"
     )
     run_store = app_ctx.get_store(run_id)
+    source_meta = dict(loaded.source_meta)
+    if loaded.raw_upload_bytes is not None:
+      ext = (
+          loaded.raw_upload_ext
+          if loaded.raw_upload_ext in (".csv", ".tsv")
+          else ".csv"
+      )
+      digest = hashlib.sha256(loaded.raw_upload_bytes).hexdigest()[:12]
+      input_rel_path = f"inputs/catalog_{digest}{ext}"
+      content_type = (
+          "text/tab-separated-values; charset=utf-8"
+          if ext == ".tsv"
+          else "text/csv; charset=utf-8"
+      )
+      run_store.save_bytes(
+          input_rel_path,
+          loaded.raw_upload_bytes,
+          content_type=content_type,
+      )
+      source_meta["input_artifact_path"] = input_rel_path
+
     run_store.write_json(
         "state/catalog.json", [it.to_dict() for it in report.items]
     )
@@ -529,7 +691,7 @@ def create_app(
         "run_id": run_id,
         "created_at": created_at,
         "updated_at": created_at,
-        "source_label": source_label,
+        "source_label": loaded.source_label,
         "source_meta": source_meta,
         "target_w": target_w,
         "target_h": target_h,
@@ -543,18 +705,7 @@ def create_app(
         "gaps": None,
     }
     run_store.write_json("state/run_meta.json", run_meta)
-    _record_run_in_index(
-        root_store,
-        {
-            "run_id": run_id,
-            "created_at": created_at,
-            "source_label": source_label,
-            "valid_rows": report.valid_rows,
-            "target_size": f"{target_w}x{target_h}",
-            "upscale_model": upscale_model,
-            "generation_model": generation_model,
-        },
-    )
+    _record_run_in_index(root_store, _build_run_index_entry(run_meta))
 
     probe_dispatch: dict[str, Any] | None = None
     if auto_probe:
@@ -634,6 +785,59 @@ def create_app(
         "catalog_total": len(catalog),
         "catalog_preview": catalog[offset : offset + limit],
     }
+
+  @app.post("/api/runs/{run_id}/config")
+  def update_run_config(
+      run_id: str,
+      body: RunConfigUpdateRequest,
+  ) -> dict[str, Any]:
+    clean_id = validate_run_id(run_id)
+    target_w, target_h = _validate_run_config(
+        body.target_size,
+        body.fit_mode,
+        body.upscale_model,
+        body.generation_model,
+    )
+
+    store = app_ctx.get_store(clean_id)
+    meta = store.read_json("state/run_meta.json")
+    if not meta:
+      raise HTTPException(
+          status_code=404, detail=f"Run '{clean_id}' not found."
+      )
+
+    worker_status = _annotate_stale_worker(
+        store.read_json("state/worker_status.json")
+    )
+    if (
+        worker_status is not None
+        and worker_status.get("step") == "probe"
+        and worker_status.get("status") in ("queued", "running")
+        and not worker_status.get("is_stale")
+    ):
+      raise HTTPException(
+          status_code=409,
+          detail=(
+              "Cannot update run configuration while catalog probing is in"
+              " progress. Wait for probing to finish and retry."
+          ),
+      )
+
+    meta["target_w"] = target_w
+    meta["target_h"] = target_h
+    meta["fit_mode"] = body.fit_mode
+    meta["upscale_model"] = body.upscale_model
+    meta["generation_model"] = body.generation_model
+    meta["updated_at"] = _utc_now_iso()
+
+    _recompute_probed_gaps(store, meta)
+    store.write_json("state/run_meta.json", meta)
+    _record_run_in_index(
+        app_ctx.get_store(""),
+        _build_run_index_entry(meta),
+        preserve_order=True,
+    )
+    return {"run": meta}
 
   @app.post("/api/runs/{run_id}/probe")
   def probe_run(run_id: str, async_job: bool = False) -> dict[str, Any]:
@@ -921,9 +1125,15 @@ def create_app(
     if not store.exists(clean_rel):
       raise HTTPException(status_code=404, detail="Artifact not found.")
     filename = os.path.basename(clean_rel)
-    mime_type, _ = mimetypes.guess_type(filename)
-    mime_type = mime_type or "application/octet-stream"
-    is_download = filename.lower().endswith((".zip", ".csv"))
+    lower_name = filename.lower()
+    if lower_name.endswith(".csv"):
+      mime_type = "text/csv; charset=utf-8"
+    elif lower_name.endswith(".tsv"):
+      mime_type = "text/tab-separated-values; charset=utf-8"
+    else:
+      guessed, _ = mimetypes.guess_type(filename)
+      mime_type = guessed or "application/octet-stream"
+    is_download = lower_name.endswith((".zip", ".csv", ".tsv"))
     disposition = (
         f'attachment; filename="{filename}"'
         if is_download

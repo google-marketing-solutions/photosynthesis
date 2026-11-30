@@ -732,3 +732,188 @@ describe('progress & stepper formatting helpers', () => {
     }
   });
 });
+
+describe('Step 1 run input & configuration binding helpers', () => {
+  it('sanitizes Google Sheet URLs and input artifact paths strictly', () => {
+    const validId = '1iEX9u_ILev2yUOLyIOaYowX_qWGj-Lx3n1y6hfy8NmQ';
+    const canonical = `https://docs.google.com/spreadsheets/d/${validId}/edit`;
+
+    assert.equal(TEST_ONLY.buildCanonicalSheetUrl(validId), canonical);
+    assert.equal(TEST_ONLY.buildCanonicalSheetUrl('short'), '');
+    assert.equal(TEST_ONLY.sanitizeGoogleSheetUrl(canonical), canonical);
+    assert.equal(
+      TEST_ONLY.sanitizeGoogleSheetUrl(
+        `https://docs.google.com/spreadsheets/d/${validId}`,
+      ),
+      canonical,
+    );
+    assert.equal(TEST_ONLY.sanitizeGoogleSheetUrl('javascript:alert(1)'), '');
+    assert.equal(
+      TEST_ONLY.sanitizeGoogleSheetUrl(
+        `https://evil.example.com/spreadsheets/d/${validId}/edit`,
+      ),
+      '',
+    );
+
+    assert.equal(
+      TEST_ONLY.extractSheetIdFromInput(
+        `https://docs.google.com/spreadsheets/d/${validId}/edit#gid=42`,
+      ),
+      validId,
+    );
+    assert.equal(TEST_ONLY.extractSheetIdFromInput(validId), validId);
+    assert.equal(
+      TEST_ONLY.extractSheetIdFromInput(
+        `https://evil.example.com/spreadsheets/d/${validId}/edit`,
+      ),
+      '',
+    );
+
+    assert.equal(
+      TEST_ONLY.sanitizeInputArtifactPath('inputs/catalog_a1b2c3d4e5f6.csv'),
+      'inputs/catalog_a1b2c3d4e5f6.csv',
+    );
+    assert.equal(
+      TEST_ONLY.sanitizeInputArtifactPath('inputs/catalog_a1b2c3d4e5f6.tsv'),
+      'inputs/catalog_a1b2c3d4e5f6.tsv',
+    );
+    assert.equal(
+      TEST_ONLY.sanitizeInputArtifactPath('inputs/../state/run_meta.json'),
+      '',
+    );
+    assert.equal(
+      TEST_ONLY.sanitizeInputArtifactPath('state/run_meta.json'),
+      '',
+    );
+  });
+
+  it('hydrates Google Sheet bindings including legacy runs with only sheet_id', () => {
+    const sheetId = '1iEX9u_ILev2yUOLyIOaYowX_qWGj-Lx3n1y6hfy8NmQ';
+    const meta = TEST_ONLY.parseRunMetadata(
+      TEST_ONLY.toFieldMap({
+        run_id: 'run-sheet-legacy',
+        created_at: '2026-11-28T04:15:00+00:00',
+        source_label: 'Google Sheet: Demo Catalog -> Input_Items',
+        source_meta: {
+          type: 'google_sheet',
+          sheet_id: sheetId,
+          spreadsheet_title: 'Demo Catalog',
+          tab_name: 'Input_Items',
+        },
+        target_w: 2000,
+        target_h: 2000,
+        fit_mode: 'crop',
+        upscale_model: 'gemini-3.1-flash-lite-image',
+        generation_model: 'gemini-3.1-flash-image',
+        probed: true,
+        validation: {valid: true, valid_rows: 42},
+      }),
+    );
+
+    const binding = TEST_ONLY.resolveRunInputBinding(meta);
+    assert.equal(binding.sourceMode, 'sheet');
+    assert.equal(
+      binding.sheetUrl,
+      `https://docs.google.com/spreadsheets/d/${sheetId}/edit`,
+    );
+    assert.equal(binding.sheetTab, 'Input_Items');
+    assert.equal(binding.targetSize, '2000x2000');
+    assert.equal(binding.fitMode, 'crop');
+    assert.equal(binding.upscaleModel, 'gemini-3.1-flash-lite-image');
+    assert.equal(binding.generationModel, 'gemini-3.1-flash-image');
+    assert.equal(binding.rowCount, 42);
+
+    assert.equal(
+      TEST_ONLY.hasUnsavedConfigChanges(meta, {
+        targetSize: '2000x2000',
+        fitMode: 'crop',
+        upscaleModel: 'gemini-3.1-flash-lite-image',
+        generationModel: 'gemini-3.1-flash-image',
+      }),
+      false,
+    );
+    assert.equal(
+      TEST_ONLY.hasUnsavedConfigChanges(meta, {
+        targetSize: '1500x1500',
+        fitMode: 'crop',
+        upscaleModel: 'gemini-3.1-flash-lite-image',
+        generationModel: 'gemini-3.1-flash-image',
+      }),
+      true,
+    );
+
+    // Same sheet ID (raw or with #gid) and same tab is NOT modified.
+    assert.equal(
+      TEST_ONLY.hasModifiedInputSource(
+        meta,
+        'sheet',
+        false,
+        sheetId,
+        'Input_Items',
+      ),
+      false,
+    );
+    assert.equal(
+      TEST_ONLY.hasModifiedInputSource(
+        meta,
+        'sheet',
+        false,
+        `https://docs.google.com/spreadsheets/d/${sheetId}/edit#gid=0`,
+        'Input_Items',
+      ),
+      false,
+    );
+    // Switching tab or source mode marks the input source as modified.
+    assert.equal(
+      TEST_ONLY.hasModifiedInputSource(
+        meta,
+        'sheet',
+        false,
+        sheetId,
+        'Other_Tab',
+      ),
+      true,
+    );
+    assert.equal(
+      TEST_ONLY.hasModifiedInputSource(meta, 'csv', false, '', ''),
+      true,
+    );
+  });
+
+  it('hydrates CSV run bindings and detects staged replacement uploads', () => {
+    const meta = TEST_ONLY.parseRunMetadata(
+      TEST_ONLY.toFieldMap({
+        run_id: 'run-csv-01',
+        source_label: 'CSV Upload: catalog.csv',
+        source_meta: {
+          type: 'csv',
+          filename: 'catalog.csv',
+          size_bytes: 12345,
+          row_count: 100,
+          input_artifact_path: 'inputs/catalog_deadbeef1234.csv',
+        },
+        target_w: 1500,
+        target_h: 1500,
+        fit_mode: 'pad',
+        upscale_model: 'lanczos',
+        generation_model: 'gemini-3.1-flash-image',
+        probed: true,
+      }),
+    );
+
+    const binding = TEST_ONLY.resolveRunInputBinding(meta);
+    assert.equal(binding.sourceMode, 'csv');
+    assert.equal(binding.csvFilename, 'catalog.csv');
+    assert.equal(binding.csvSizeBytes, 12345);
+    assert.equal(binding.csvArtifactPath, 'inputs/catalog_deadbeef1234.csv');
+    assert.equal(binding.rowCount, 100);
+    assert.equal(
+      TEST_ONLY.hasModifiedInputSource(meta, 'csv', false, '', ''),
+      false,
+    );
+    assert.equal(
+      TEST_ONLY.hasModifiedInputSource(meta, 'csv', true, '', ''),
+      true,
+    );
+  });
+});

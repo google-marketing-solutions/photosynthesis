@@ -58,8 +58,11 @@ def test_index_html_csp_compliant_no_inline_scripts_or_handlers():
   assert not re.search(r"\son[a-z]+\s*=", html_text, re.I)
   assert 'href="/static/styles.css"' in html_text
   assert 'type="module" src="/static/dist/app.js"' in html_text
-  # Verify progress UI containers and auto-refresh controls exist.
+  # Verify progress UI, Step 1 run-binding, and auto-refresh controls exist.
   for required_id in (
+      "bound-run-banner",
+      "csv-dropzone-title",
+      "save-run-config-btn",
       "probe-progress-card",
       "pilot-progress-card",
       "export-progress-card",

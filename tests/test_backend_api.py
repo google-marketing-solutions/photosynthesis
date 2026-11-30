@@ -505,3 +505,212 @@ def test_per_step_batch_persistence_hydration_and_status_preserves_manifest(
   prog_stale = client.get(f"/api/runs/{run_id}/progress").json()
   assert prog_stale["batch_workers"]["upscale"]["is_stale"]
   assert prog_stale["batch_workers"]["upscale"]["stale_minutes"] >= 22
+
+
+def _mock_probe_dims(monkeypatch, dims: list[int] | None = None) -> None:
+  resolved = list(dims or [600, 400])
+  monkeypatch.setattr(
+      "backend.job_runner.probe_urls_concurrent",
+      lambda urls, existing_cache=None, check_dns=True, progress_cb=None: {
+          u: list(resolved) for u in urls
+      },
+  )
+
+
+def test_create_run_persists_csv_input_and_serves_download(monkeypatch):
+  """Persists uploaded CSV bytes under inputs/ with attachment download."""
+  _mock_probe_dims(monkeypatch)
+  client, _, _ = _build_test_client()
+  sample_bytes = build_sample_csv().encode("utf-8")
+  csv_resp = client.post(
+      "/api/runs",
+      files={"file": (r"C:\uploads\catalog_q4.csv", sample_bytes, "text/csv")},
+      data={
+          "target_size": "1500x1500",
+          "fit_mode": "pad",
+          "upscale_model": "gemini-3.1-flash-image",
+          "generation_model": "gemini-3.1-flash-image",
+          "auto_probe": "true",
+      },
+  )
+  assert csv_resp.status_code == 201
+  csv_run = csv_resp.json()["run"]
+  csv_run_id = csv_run["run_id"]
+  csv_source = csv_run["source_meta"]
+  assert csv_source["type"] == "csv"
+  assert csv_source["filename"] == "catalog_q4.csv"
+  assert csv_source["size_bytes"] == len(sample_bytes)
+  assert csv_source["row_count"] >= 1
+  input_rel = csv_source["input_artifact_path"]
+  assert input_rel.startswith("inputs/catalog_")
+  assert input_rel.endswith(".csv")
+
+  dl = client.get(f"/api/runs/{csv_run_id}/artifact/{input_rel}")
+  assert dl.status_code == 200
+  assert dl.content == sample_bytes
+  assert "attachment" in dl.headers["Content-Disposition"]
+  assert dl.headers["Content-Type"].startswith("text/csv")
+
+
+def test_update_run_config_recomputes_gaps_and_enforces_guards(monkeypatch):
+  """Persists config edits, refreshes cost gaps, and rejects 400/409 cases."""
+  _mock_probe_dims(monkeypatch)
+  client, bucket, _ = _build_test_client()
+  sample_bytes = build_sample_csv().encode("utf-8")
+  csv_resp = client.post(
+      "/api/runs",
+      files={"file": ("catalog_q4.csv", sample_bytes, "text/csv")},
+      data={
+          "target_size": "1500x1500",
+          "fit_mode": "pad",
+          "upscale_model": "gemini-3.1-flash-image",
+          "generation_model": "gemini-3.1-flash-image",
+          "auto_probe": "true",
+      },
+  )
+  assert csv_resp.status_code == 201
+  csv_run = csv_resp.json()["run"]
+  csv_run_id = csv_run["run_id"]
+  input_rel = csv_run["source_meta"]["input_artifact_path"]
+  initial_batch_cost = csv_run["gaps"]["cost_estimate_usd"][
+      "estimated_total_batch_usd"
+  ]
+
+  cfg_resp = client.post(
+      f"/api/runs/{csv_run_id}/config",
+      json={
+          "target_size": "1024x1024",
+          "fit_mode": "crop",
+          "upscale_model": MODEL_LANCZOS,
+          "generation_model": "gemini-3.1-flash-lite-image",
+      },
+  )
+  assert cfg_resp.status_code == 200
+  updated_run = cfg_resp.json()["run"]
+  assert updated_run["target_w"] == 1024
+  assert updated_run["target_h"] == 1024
+  assert updated_run["fit_mode"] == "crop"
+  assert updated_run["upscale_model"] == MODEL_LANCZOS
+  assert updated_run["generation_model"] == "gemini-3.1-flash-lite-image"
+  assert (
+      updated_run["gaps"]["cost_estimate_usd"]["estimated_total_batch_usd"]
+      < initial_batch_cost
+  )
+
+  reloaded = client.get(f"/api/runs/{csv_run_id}").json()["run"]
+  assert reloaded["target_w"] == 1024
+  assert reloaded["fit_mode"] == "crop"
+  assert reloaded["upscale_model"] == MODEL_LANCZOS
+  assert reloaded["source_meta"]["input_artifact_path"] == input_rel
+
+  runs_list = client.get("/api/runs").json()["runs"]
+  matched_idx = [r for r in runs_list if r["run_id"] == csv_run_id]
+  assert len(matched_idx) == 1
+  assert matched_idx[0]["target_size"] == "1024x1024"
+  assert matched_idx[0]["upscale_model"] == MODEL_LANCZOS
+
+  # Invalid config updates are rejected cleanly.
+  assert (
+      client.post(
+          f"/api/runs/{csv_run_id}/config",
+          json={
+              "target_size": "99999x99999",
+              "fit_mode": "pad",
+              "upscale_model": MODEL_LANCZOS,
+              "generation_model": "gemini-3.1-flash-image",
+          },
+      ).status_code
+      == 400
+  )
+  assert (
+      client.post(
+          f"/api/runs/{csv_run_id}/config",
+          json={
+              "target_size": "1500x1500",
+              "fit_mode": "pad",
+              "upscale_model": MODEL_LANCZOS,
+              "generation_model": MODEL_LANCZOS,
+          },
+      ).status_code
+      == 400
+  )
+
+  # Active non-stale probe blocks config overwrite with HTTP 409.
+  store = GcsRunStore(bucket=bucket, prefix=f"photosynthesis/runs/{csv_run_id}")
+  store.write_json(
+      "state/worker_status.json",
+      {
+          "step": "probe",
+          "status": "running",
+          "phase": "probing",
+          "started_at": (
+              datetime.datetime.now(datetime.timezone.utc).isoformat()
+          ),
+          "updated_at": (
+              datetime.datetime.now(datetime.timezone.utc).isoformat()
+          ),
+      },
+  )
+  assert (
+      client.post(
+          f"/api/runs/{csv_run_id}/config",
+          json={
+              "target_size": "2000x2000",
+              "fit_mode": "pad",
+              "upscale_model": MODEL_LANCZOS,
+              "generation_model": "gemini-3.1-flash-image",
+          },
+      ).status_code
+      == 409
+  )
+
+
+def test_create_run_persists_google_sheet_source_metadata(monkeypatch):
+  """Stores canonical sheet_url, tab names, and Step 1 settings for Sheets."""
+  _mock_probe_dims(monkeypatch)
+  sheet_id = "1iEX9u_ILev2yUOLyIOaYowX_qWGj-Lx3n1y6hfy8NmQ"
+
+  def _fake_sheet_reader(url, tab_name="", service_account_email=""):
+    del url, service_account_email
+    rows = [{
+        "id": "SKU-SHEET-1",
+        "title": "Modern Oak Chair",
+        "image_link": "https://cdn.example.com/chair.jpg",
+    }]
+    meta = {
+        "sheet_id": sheet_id,
+        "spreadsheet_title": "Retail Catalog Q4",
+        "tab_name": tab_name or "Input_Items",
+        "available_tabs": ["Input_Items", "Archive"],
+    }
+    return rows, meta
+
+  sheet_client, _, _ = _build_test_client(sheets_reader=_fake_sheet_reader)
+  sheet_resp = sheet_client.post(
+      "/api/runs",
+      data={
+          "sheet_url": (
+              f"https://docs.google.com/spreadsheets/d/{sheet_id}/edit#gid=0"
+          ),
+          "sheet_tab": "Input_Items",
+          "target_size": "2000x2000",
+          "fit_mode": "crop",
+          "upscale_model": "gemini-3.1-flash-lite-image",
+          "generation_model": "gemini-3.1-flash-image",
+          "auto_probe": "true",
+      },
+  )
+  assert sheet_resp.status_code == 201
+  sheet_run = sheet_resp.json()["run"]
+  sm = sheet_run["source_meta"]
+  assert sm["type"] == "google_sheet"
+  assert sm["sheet_id"] == sheet_id
+  assert (
+      sm["sheet_url"]
+      == f"https://docs.google.com/spreadsheets/d/{sheet_id}/edit"
+  )
+  assert sm["tab_name"] == "Input_Items"
+  assert sm["requested_tab"] == "Input_Items"
+  assert sm["row_count"] == 1
+  assert sheet_run["target_w"] == 2000
+  assert sheet_run["fit_mode"] == "crop"
