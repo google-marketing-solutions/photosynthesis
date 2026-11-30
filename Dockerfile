@@ -16,8 +16,8 @@
 FROM node:22-slim AS frontend-builder
 
 WORKDIR /frontend
-COPY frontend/package.json frontend/tsconfig.json frontend/app.ts ./
-RUN npm install --no-audit --no-fund && npx tsc
+COPY frontend/package.json frontend/package-lock.json frontend/tsconfig.json frontend/app.ts ./
+RUN npm ci --no-audit --no-fund && npx tsc
 
 # Stage 2: Minimal Python runtime for Cloud Run Service & Cloud Run Job Worker
 FROM python:3.12-slim
@@ -29,7 +29,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 WORKDIR /app
 
 COPY requirements.txt /app/requirements.txt
-RUN pip install --no-cache-dir -r /app/requirements.txt
+RUN pip install --no-cache-dir --require-hashes -r /app/requirements.txt
 
 COPY pyproject.toml /app/pyproject.toml
 COPY photosynthesis /app/photosynthesis
