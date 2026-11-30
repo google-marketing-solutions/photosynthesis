@@ -13,7 +13,8 @@
 # limitations under the License.
 """Category-routed anti-hallucination prompts for GMC product imagery.
 
-Prompt improvements over the initial prototype (validated on Kogan 100-SKU QA):
+Prompt improvements over the initial prototype (validated on 100-SKU retail
+catalog QA):
   1. Removed explicit photography gear words (e.g. 'softbox') that caused the
      model to render visible studio light fixtures at the top of the frame.
   2. Differentiated additional_1 (clean eye-level studio sweep) vs.

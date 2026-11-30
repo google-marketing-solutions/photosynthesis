@@ -419,7 +419,7 @@ def test_pilot_generate_precomputes_tasks_and_persists_incrementally(
   items = [
       CatalogItem(
           id="SKU20",
-          title="Kogan 4K Smart TV",
+          title="Example 4K Smart TV",
           image_link="https://cdn.example.com/20.jpg",
           src_dims=[800, 800],
           needs_lifestyle=True,

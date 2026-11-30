@@ -271,7 +271,7 @@ describe('response parsers', () => {
     const detailPayload = TEST_ONLY.toFieldMap({
       run: {
         run_id: 'run-01',
-        source_label: 'kogan_100.csv',
+        source_label: 'retail_catalog_100.csv',
         target_w: 1500,
         target_h: 1500,
         fit_mode: 'pad',
@@ -329,13 +329,14 @@ describe('response parsers', () => {
         job_type: 'pilot_generate',
         status: 'running',
         phase: 'pilot_generate',
-        message: 'Generating 2/5: SKU 12581210 — Lifestyle scene (Kogan 4K TV)',
+        message:
+          'Generating 2/5: SKU 12581210 — Lifestyle scene (Example 4K TV)',
         current: 2,
         total: 5,
         percent: 40,
         current_item: {
           sku_id: '12581210',
-          title: 'Kogan 4K TV',
+          title: 'Example 4K TV',
           asset_label: 'Lifestyle scene',
         },
         started_at: '2026-11-28T00:10:00+00:00',
@@ -351,7 +352,7 @@ describe('response parsers', () => {
         results: [
           {
             id: '12581210',
-            title: 'Kogan 4K TV',
+            title: 'Example 4K TV',
             profile_label: 'Electronics',
             prompt_profile: 'electronics',
             src_artifact_path: 'pilot_qa/src/12581210_orig.jpg',

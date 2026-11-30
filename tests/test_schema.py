@@ -96,7 +96,7 @@ def test_safe_filename_and_csv_sanitization():
 
 def test_is_safe_public_url_blocks_ssrf_targets():
   assert is_safe_public_url("https://cdn.example.com/item.jpg")[0] is True
-  assert is_safe_public_url("http://assets.kogan.com/a.jpg?w=753")[0] is True
+  assert is_safe_public_url("http://assets.example.com/a.jpg?w=753")[0]
   for bad in (
       "",
       "file:///etc/passwd",
