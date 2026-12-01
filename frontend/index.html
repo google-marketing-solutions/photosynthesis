@@ -74,6 +74,7 @@
           </div>
           <div class="btn-group">
             <a class="btn btn-secondary" href="/api/sample-csv" download>Download Sample CSV</a>
+            <button type="button" id="open-prompts-btn" class="btn btn-secondary">Prompt Templates</button>
             <button type="button" id="toggle-schema-btn" class="btn btn-ghost">Schema Guide</button>
           </div>
         </div>
@@ -133,11 +134,18 @@
           </div>
         </div>
 
+        <div class="run-name-row">
+          <div class="field">
+            <label for="run-name-input">Run Name (optional)</label>
+            <input type="text" id="run-name-input" class="text-input" maxlength="100" placeholder="Optional display name for a new run (e.g. Q4 Furniture Catalog)">
+          </div>
+        </div>
+
         <div class="form-grid four-col config-row">
           <div class="field">
             <label for="target-size-select">Target Output Size</label>
             <select id="target-size-select" class="select-input">
-              <option value="1500x1500" selected>1500x1500 (GMC BFM)</option>
+              <option value="1500x1500" selected>1500x1500 (Recommended)</option>
               <option value="1024x1024">1024x1024 (1K)</option>
               <option value="2000x2000">2000x2000 (2K High)</option>
             </select>
@@ -152,16 +160,16 @@
           <div class="field">
             <label for="upscale-model-select">Main Upscale Model</label>
             <select id="upscale-model-select" class="select-input">
-              <option value="gemini-3.1-flash-image" selected>gemini-3.1-flash-image (2K Pro)</option>
-              <option value="gemini-3.1-flash-lite-image">gemini-3.1-flash-lite-image (1K Lite)</option>
+              <option value="gemini-3.1-flash-lite-image" selected>gemini-3.1-flash-lite-image (1K Lite)</option>
+              <option value="gemini-3.1-flash-image">gemini-3.1-flash-image (2K Pro)</option>
               <option value="lanczos">lanczos ($0.00 Pillow)</option>
             </select>
           </div>
           <div class="field">
             <label for="gen-model-select">Additional &amp; Lifestyle Model</label>
             <select id="gen-model-select" class="select-input">
-              <option value="gemini-3.1-flash-image" selected>gemini-3.1-flash-image (2K Pro)</option>
-              <option value="gemini-3.1-flash-lite-image">gemini-3.1-flash-lite-image (1K Lite)</option>
+              <option value="gemini-3.1-flash-lite-image" selected>gemini-3.1-flash-lite-image (1K Lite)</option>
+              <option value="gemini-3.1-flash-image">gemini-3.1-flash-image (2K Pro)</option>
             </select>
           </div>
         </div>
@@ -217,7 +225,10 @@
         <div id="preflight-result" class="preflight-box hidden"></div>
         <div id="kpi-grid" class="kpi-grid"></div>
         <div class="profile-section">
-          <div class="section-label">GPC 6-Vertical Prompt Routing</div>
+          <div class="profile-section-head">
+            <div class="section-label">Prompt Category Count</div>
+            <button type="button" id="edit-prompts-gap-btn" class="btn btn-ghost btn-sm">View / Edit Prompts</button>
+          </div>
           <div id="profile-pills" class="badge-row"></div>
         </div>
       </div>
@@ -242,16 +253,16 @@
           <div class="field">
             <label for="pilot-upscale-model">Step 2A Upscale Model</label>
             <select id="pilot-upscale-model" class="select-input">
+              <option value="gemini-3.1-flash-lite-image" selected>gemini-3.1-flash-lite-image (1K Lite)</option>
               <option value="gemini-3.1-flash-image">gemini-3.1-flash-image (2K Pro)</option>
-              <option value="gemini-3.1-flash-lite-image">gemini-3.1-flash-lite-image (1K Lite)</option>
               <option value="lanczos">lanczos ($0.00 Pillow)</option>
             </select>
           </div>
           <div class="field">
             <label for="pilot-gen-model">Step 3A Generation Model</label>
             <select id="pilot-gen-model" class="select-input">
+              <option value="gemini-3.1-flash-lite-image" selected>gemini-3.1-flash-lite-image (1K Lite)</option>
               <option value="gemini-3.1-flash-image">gemini-3.1-flash-image (2K Pro)</option>
-              <option value="gemini-3.1-flash-lite-image">gemini-3.1-flash-lite-image (1K Lite)</option>
             </select>
           </div>
           <div class="field">
@@ -306,8 +317,8 @@
             <div class="field">
               <label for="batch-upscale-model">Model</label>
               <select id="batch-upscale-model" class="select-input">
+                <option value="gemini-3.1-flash-lite-image" selected>gemini-3.1-flash-lite-image (1K Lite)</option>
                 <option value="gemini-3.1-flash-image">gemini-3.1-flash-image (2K Pro)</option>
-                <option value="gemini-3.1-flash-lite-image">gemini-3.1-flash-lite-image (1K Lite)</option>
                 <option value="lanczos">lanczos ($0.00 Pillow)</option>
               </select>
             </div>
@@ -344,8 +355,8 @@
             <div class="field">
               <label for="batch-gen-model">Model</label>
               <select id="batch-gen-model" class="select-input">
+                <option value="gemini-3.1-flash-lite-image" selected>gemini-3.1-flash-lite-image (1K Lite)</option>
                 <option value="gemini-3.1-flash-image">gemini-3.1-flash-image (2K Pro)</option>
-                <option value="gemini-3.1-flash-lite-image">gemini-3.1-flash-lite-image (1K Lite)</option>
               </select>
             </div>
             <label class="checkbox-row">
@@ -454,6 +465,37 @@
         <button type="button" id="lightbox-close-btn" class="btn btn-ghost btn-sm">Close</button>
       </div>
       <img id="lightbox-img" alt="Zoomed product image">
+    </div>
+  </div>
+
+  <!-- Global Prompt Templates & Category Routing Modal -->
+  <div id="prompts-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="prompts-modal-title">
+    <div class="prompts-modal-card">
+      <div class="prompts-modal-header">
+        <div>
+          <h3 id="prompts-modal-title">Prompt Templates &amp; Category Routing</h3>
+          <p class="muted">Persisted globally across all runs in this project.</p>
+        </div>
+        <button type="button" id="prompts-close-btn" class="btn btn-ghost btn-sm">Close</button>
+      </div>
+
+      <div id="prompts-error-banner" class="prompts-error-banner hidden" role="alert"></div>
+
+      <div class="prompts-layout">
+        <aside class="prompts-sidebar" aria-label="Prompt template list">
+          <button type="button" id="prompts-new-cat-btn" class="btn btn-secondary btn-sm prompts-new-btn">+ New Category</button>
+          <div id="prompts-nav-list" class="prompts-nav-list"></div>
+        </aside>
+        <div id="prompts-editor-pane" class="prompts-editor-pane"></div>
+      </div>
+
+      <div class="prompts-modal-footer">
+        <div id="prompts-footer-left" class="prompts-footer-left"></div>
+        <div class="modal-actions prompts-footer-actions">
+          <button type="button" id="prompts-cancel-btn" class="btn btn-secondary">Cancel</button>
+          <button type="button" id="prompts-save-btn" class="btn btn-primary">Save Changes</button>
+        </div>
+      </div>
     </div>
   </div>
 

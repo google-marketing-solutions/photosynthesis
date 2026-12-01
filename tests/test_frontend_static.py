@@ -58,9 +58,14 @@ def test_index_html_csp_compliant_no_inline_scripts_or_handlers():
   assert not re.search(r"\son[a-z]+\s*=", html_text, re.I)
   assert 'href="/static/styles.css"' in html_text
   assert 'type="module" src="/static/dist/app.js"' in html_text
-  # Verify progress UI, Step 1 run-binding, and auto-refresh controls exist.
+  # Verify progress UI, Step 1 run-binding, run name, prompt manager, and
+  # auto-refresh controls exist.
   for required_id in (
       "bound-run-banner",
+      "run-name-input",
+      "open-prompts-btn",
+      "edit-prompts-gap-btn",
+      "prompts-modal",
       "csv-dropzone-title",
       "save-run-config-btn",
       "probe-progress-card",
@@ -71,6 +76,20 @@ def test_index_html_csp_compliant_no_inline_scripts_or_handlers():
       "auto-refresh-status",
   ):
     assert f'id="{required_id}"' in html_text
+
+  assert "1500x1500 (Recommended)" in html_text
+  assert "1500x1500 (GMC BFM)" not in html_text
+  assert "Prompt Category Count" in html_text
+  assert "GPC 6-Vertical Prompt Routing" not in html_text
+  assert (
+      html_text.count('<option value="gemini-3.1-flash-lite-image" selected>')
+      == 6
+  )
+
+  ts_text = (FRONTEND_DIR / "app.ts").read_text(encoding="utf-8")
+  assert "Additional Images Needed" in ts_text
+  assert "Est. Full Batch (50% cost)" in ts_text
+  assert "Additional Studio Needed" not in ts_text
 
 
 def test_styles_respect_reduced_motion_and_pure_english_ui():

@@ -33,6 +33,7 @@ interface SchemaColumnSpec {
 
 interface RunListItem {
   readonly runId: string;
+  readonly runName: string;
   readonly validRows: number;
   readonly targetSize: string;
 }
@@ -60,6 +61,7 @@ interface ValidationSummary {
 }
 
 interface ProfileCount {
+  readonly profile: string;
   readonly label: string;
   readonly count: number;
 }
@@ -120,6 +122,7 @@ interface Step1ConfigSnapshot {
 
 interface RunMetadata {
   readonly runId: string;
+  readonly runName: string;
   readonly createdAt: string;
   readonly updatedAt: string;
   readonly sourceLabel: string;
@@ -132,6 +135,49 @@ interface RunMetadata {
   readonly probed: boolean;
   readonly validation: ValidationSummary | null;
   readonly gaps: GapAuditSummary | null;
+}
+
+interface PromptCategoryConfig {
+  readonly key: string;
+  readonly label: string;
+  readonly isBuiltin: boolean;
+  readonly isDefaultFallback: boolean;
+  readonly keywords: readonly string[];
+  readonly lifestyle: string;
+  readonly additional: readonly string[];
+}
+
+interface PromptConfig {
+  readonly upscalePrompt: string;
+  readonly categories: readonly PromptCategoryConfig[];
+}
+
+interface EditablePromptCategory {
+  draftId: string;
+  key: string;
+  label: string;
+  isBuiltin: boolean;
+  isDefaultFallback: boolean;
+  isNew: boolean;
+  keywordsText: string;
+  lifestyle: string;
+  additional1: string;
+  additional2: string;
+  additional3: string;
+}
+
+type PromptConfirmAction = 'delete' | 'reset_current' | 'reset_all';
+
+interface PromptModalState {
+  open: boolean;
+  saving: boolean;
+  selectedTarget: string;
+  upscalePrompt: string;
+  categories: EditablePromptCategory[];
+  defaults: PromptConfig | null;
+  confirmAction: PromptConfirmAction | null;
+  errorMessage: string;
+  nextDraftCounter: number;
 }
 
 interface PilotUpscaleItem {
@@ -307,6 +353,7 @@ interface WizardState {
   selectedFile: File | null;
   activeRunId: string;
   activeRunMeta: RunMetadata | null;
+  editingRunName: boolean;
   activeStep: number;
   initialUrlHydrated: boolean;
   runLoadVersion: number;
@@ -321,6 +368,7 @@ interface WizardState {
   autoRefreshUserDisabled: boolean;
   elapsedTickerId: number | null;
   elapsedAnchors: Map<string, number>;
+  promptModal: PromptModalState;
 }
 
 interface ProgressCardAction {
@@ -380,8 +428,14 @@ const MAX_DISPLAYED_ISSUES = 100;
 const DEFAULT_PILOT_COUNT = 5;
 const DEFAULT_TARGET_SIZE = '1500x1500';
 const DEFAULT_FIT_MODE = 'pad';
-const DEFAULT_UPSCALE_MODEL = 'gemini-3.1-flash-image';
-const DEFAULT_GENERATION_MODEL = 'gemini-3.1-flash-image';
+const DEFAULT_UPSCALE_MODEL = 'gemini-3.1-flash-lite-image';
+const DEFAULT_GENERATION_MODEL = 'gemini-3.1-flash-lite-image';
+const MAX_RUN_NAME_LENGTH = 100;
+const MAX_PROMPT_CHARS = 4000;
+const MAX_CATEGORY_LABEL_CHARS = 80;
+const MAX_PROMPT_CATEGORIES = 30;
+const MAX_KEYWORDS_PER_CATEGORY = 100;
+const CONTROL_CHARS_INLINE_RE = /[\u0000-\u001f\u007f]/;
 const DEFAULT_DROPZONE_TITLE = 'Drop a CSV/TSV file here, or click to browse';
 const DEFAULT_DROPZONE_SUB =
   'Max 10 MB · UTF-8 CSV/TSV · Required: id, image_link';
@@ -419,6 +473,7 @@ const wizardState: WizardState = {
   selectedFile: null,
   activeRunId: '',
   activeRunMeta: null,
+  editingRunName: false,
   activeStep: 1,
   initialUrlHydrated: false,
   runLoadVersion: 0,
@@ -433,6 +488,17 @@ const wizardState: WizardState = {
   autoRefreshUserDisabled: false,
   elapsedTickerId: null,
   elapsedAnchors: new Map<string, number>(),
+  promptModal: {
+    open: false,
+    saving: false,
+    selectedTarget: 'upscale',
+    upscalePrompt: '',
+    categories: [],
+    defaults: null,
+    confirmAction: null,
+    errorMessage: '',
+    nextDraftCounter: 1,
+  },
 };
 
 let initialized = false;
@@ -588,11 +654,194 @@ function parseRunList(rawRuns: unknown): readonly RunListItem[] {
     const runMap = toFieldMap(entry);
     runs.push({
       runId: readString(runMap, 'run_id'),
+      runName: readString(runMap, 'run_name').trim(),
       validRows: readNumber(runMap, 'valid_rows'),
       targetSize: readString(runMap, 'target_size'),
     });
   }
   return runs;
+}
+
+function formatRunSelectOptionLabel(run: RunListItem): string {
+  if (run.runName) {
+    return `${run.runName} (${run.runId} · ${run.validRows} SKUs · ${run.targetSize})`;
+  }
+  return `${run.runId} (${run.validRows} SKUs · ${run.targetSize})`;
+}
+
+function formatGapRunSubtitle(runMeta: RunMetadata): string {
+  const prefix = runMeta.runName
+    ? `${runMeta.runName} (${runMeta.runId})`
+    : `Run ${runMeta.runId}`;
+  return (
+    `${prefix} · ${runMeta.sourceLabel} · Target ` +
+    `${runMeta.targetWidth}x${runMeta.targetHeight} (${runMeta.fitMode})`
+  );
+}
+
+function parsePromptCategory(
+  fields: ReadonlyMap<string, unknown>,
+): PromptCategoryConfig {
+  return {
+    key: readString(fields, 'key').trim(),
+    label: readString(fields, 'label').trim(),
+    isBuiltin: readBoolean(fields, 'is_builtin'),
+    isDefaultFallback: readBoolean(fields, 'is_default_fallback'),
+    keywords: readStringArray(fields, 'keywords'),
+    lifestyle: readString(fields, 'lifestyle'),
+    additional: readStringArray(fields, 'additional'),
+  };
+}
+
+function parsePromptConfig(fields: ReadonlyMap<string, unknown>): PromptConfig {
+  const categories: PromptCategoryConfig[] = [];
+  for (const entry of readArray(fields, 'categories')) {
+    categories.push(parsePromptCategory(toFieldMap(entry)));
+  }
+  return {
+    upscalePrompt: readString(fields, 'upscale_prompt'),
+    categories,
+  };
+}
+
+function splitKeywordInput(rawText: string): readonly string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const token of rawText.split(/[,\r\n]+/)) {
+    const cleaned = token.trim();
+    if (!cleaned) continue;
+    const low = cleaned.toLowerCase();
+    if (!seen.has(low)) {
+      seen.add(low);
+      out.push(cleaned);
+    }
+  }
+  return out;
+}
+
+function toEditablePromptCategory(
+  cat: PromptCategoryConfig,
+): EditablePromptCategory {
+  return {
+    draftId: cat.key,
+    key: cat.key,
+    label: cat.label,
+    isBuiltin: cat.isBuiltin,
+    isDefaultFallback: cat.isDefaultFallback,
+    isNew: false,
+    keywordsText: cat.keywords.join(', '),
+    lifestyle: cat.lifestyle,
+    additional1: cat.additional[0] ?? '',
+    additional2: cat.additional[1] ?? '',
+    additional3: cat.additional[2] ?? '',
+  };
+}
+
+interface PromptSaveBuildResult {
+  readonly error: string;
+  readonly payload: Readonly<Record<string, unknown>> | null;
+}
+
+function buildPromptSavePayload(
+  upscalePrompt: string,
+  categories: readonly EditablePromptCategory[],
+  activeRunId: string,
+): PromptSaveBuildResult {
+  const trimmedUpscale = upscalePrompt.trim();
+  if (!trimmedUpscale) {
+    return {error: 'Main Upscale Prompt cannot be empty.', payload: null};
+  }
+  if (trimmedUpscale.length > MAX_PROMPT_CHARS) {
+    return {
+      error: `Main Upscale Prompt exceeds ${MAX_PROMPT_CHARS} characters.`,
+      payload: null,
+    };
+  }
+  if (categories.length === 0) {
+    return {
+      error: 'At least one prompt category is required.',
+      payload: null,
+    };
+  }
+  if (categories.length > MAX_PROMPT_CATEGORIES) {
+    return {
+      error: `Maximum ${MAX_PROMPT_CATEGORIES} prompt categories allowed.`,
+      payload: null,
+    };
+  }
+
+  const serializedCats: Array<Readonly<Record<string, unknown>>> = [];
+  for (const cat of categories) {
+    const label = cat.label.trim();
+    if (!label || label.length > MAX_CATEGORY_LABEL_CHARS) {
+      return {
+        error: `Each category needs a name (1-${MAX_CATEGORY_LABEL_CHARS} chars).`,
+        payload: null,
+      };
+    }
+    if (CONTROL_CHARS_INLINE_RE.test(label)) {
+      return {
+        error: `Category name "${label}" contains invalid control characters.`,
+        payload: null,
+      };
+    }
+    const keywords = cat.isDefaultFallback
+      ? []
+      : splitKeywordInput(cat.keywordsText);
+    if (!cat.isBuiltin && keywords.length === 0) {
+      return {
+        error: `Custom category "${label}" requires at least one GPC match keyword or numeric GPC ID.`,
+        payload: null,
+      };
+    }
+    if (keywords.length > MAX_KEYWORDS_PER_CATEGORY) {
+      return {
+        error: `Category "${label}" exceeds ${MAX_KEYWORDS_PER_CATEGORY} keywords.`,
+        payload: null,
+      };
+    }
+    const lifestyle = cat.lifestyle.trim();
+    if (!lifestyle || lifestyle.length > MAX_PROMPT_CHARS) {
+      return {
+        error: `Lifestyle prompt for "${label}" must be 1-${MAX_PROMPT_CHARS} characters.`,
+        payload: null,
+      };
+    }
+    const add1 = cat.additional1.trim();
+    const add2 = cat.additional2.trim();
+    const add3 = cat.additional3.trim();
+    if (!add1) {
+      return {
+        error: `Additional Image Prompt 1 is required for "${label}".`,
+        payload: null,
+      };
+    }
+    const additional = [add1, add2, add3].filter((entry) => entry.length > 0);
+    for (const entry of additional) {
+      if (entry.length > MAX_PROMPT_CHARS) {
+        return {
+          error: `Additional prompt for "${label}" exceeds ${MAX_PROMPT_CHARS} characters.`,
+          payload: null,
+        };
+      }
+    }
+    serializedCats.push({
+      key: cat.isNew ? '' : cat.key,
+      label,
+      keywords,
+      lifestyle,
+      additional,
+    });
+  }
+
+  return {
+    error: '',
+    payload: {
+      upscale_prompt: trimmedUpscale,
+      categories: serializedCats,
+      active_run_id: activeRunId.trim() || null,
+    },
+  };
 }
 
 function parseValidationIssues(
@@ -647,6 +896,7 @@ function parseGapAuditSummary(
   for (const entry of readArray(fields, 'profile_distribution')) {
     const profileMap = toFieldMap(entry);
     profiles.push({
+      profile: readString(profileMap, 'profile'),
       label: readString(profileMap, 'label'),
       count: readNumber(profileMap, 'count'),
     });
@@ -739,6 +989,7 @@ function parseRunMetadata(fields: ReadonlyMap<string, unknown>): RunMetadata {
   const gapsMap = readMapOrNull(fields, 'gaps');
   return {
     runId: readString(fields, 'run_id'),
+    runName: readString(fields, 'run_name').trim(),
     createdAt: readString(fields, 'created_at'),
     updatedAt: readString(fields, 'updated_at'),
     sourceLabel: readString(fields, 'source_label'),
@@ -1743,7 +1994,7 @@ function renderRunSelector(runs: readonly RunListItem[]): void {
   for (const run of runs) {
     const option = document.createElement('option');
     option.value = run.runId;
-    option.textContent = `${run.runId} (${run.validRows} SKUs · ${run.targetSize})`;
+    option.textContent = formatRunSelectOptionLabel(run);
     if (run.runId === previousRunId) {
       option.selected = true;
     }
@@ -1774,6 +2025,19 @@ function buildInputFormData(): FormData | null {
     formData.append('sheet_url', sheetUrl);
     formData.append('sheet_tab', sheetTab);
   }
+  const runName = getControlValue('run-name-input').trim();
+  if (runName.length > MAX_RUN_NAME_LENGTH) {
+    showToast(
+      `Run name must be ${MAX_RUN_NAME_LENGTH} characters or fewer.`,
+      'error',
+    );
+    return null;
+  }
+  if (CONTROL_CHARS_INLINE_RE.test(runName)) {
+    showToast('Run name must not contain control characters.', 'error');
+    return null;
+  }
+  formData.append('run_name', runName);
   formData.append('target_size', getControlValue('target-size-select'));
   formData.append('fit_mode', getControlValue('fit-mode-select'));
   formData.append('upscale_model', getControlValue('upscale-model-select'));
@@ -1888,9 +2152,7 @@ function renderGaps(runMeta: RunMetadata): void {
   card.classList.remove('hidden');
   const labelEl = document.getElementById('gaps-run-label');
   if (labelEl) {
-    labelEl.textContent =
-      `Run ${runMeta.runId} · ${runMeta.sourceLabel} · Target ` +
-      `${runMeta.targetWidth}x${runMeta.targetHeight} (${runMeta.fitMode})`;
+    labelEl.textContent = formatGapRunSubtitle(runMeta);
   }
 
   const grid = document.getElementById('kpi-grid');
@@ -1918,7 +2180,7 @@ function renderGaps(runMeta: RunMetadata): void {
         extraClass: '',
       },
       {
-        label: 'Additional Studio Needed',
+        label: 'Additional Images Needed',
         value: String(gaps.totalNetAdditionalImages),
         sub: `${gaps.additionalCandidates} SKU(s) (lifestyle reused)`,
         extraClass: '',
@@ -1936,7 +2198,7 @@ function renderGaps(runMeta: RunMetadata): void {
         extraClass: '',
       },
       {
-        label: 'Est. Full Batch (50%)',
+        label: 'Est. Full Batch (50% cost)',
         value: `$${gaps.estimatedTotalBatchUsd.toFixed(2)}`,
         sub: `${gaps.totalDeliverableImages} total deliverables`,
         extraClass: 'highlight',
@@ -1958,13 +2220,19 @@ function renderGaps(runMeta: RunMetadata): void {
   if (pills) {
     pills.replaceChildren();
     for (const profile of gaps.profileDistribution) {
-      pills.appendChild(
-        createEl(
-          'span',
-          {className: 'pill pill-info'},
-          `${profile.label}: ${profile.count}`,
-        ),
+      const pillBtn = createEl(
+        'button',
+        {
+          type: 'button',
+          className: 'pill pill-info pill-btn',
+          title: 'Click to view or edit prompt template for this category',
+        },
+        `${profile.label}: ${profile.count}`,
       );
+      pillBtn.addEventListener('click', () => {
+        void openPromptsModal(profile.profile);
+      });
+      pills.appendChild(pillBtn);
     }
   }
 }
@@ -3463,12 +3731,14 @@ function resetDropzoneVisual(): void {
 
 function resetStep1Form(): void {
   wizardState.activeRunMeta = null;
+  wizardState.editingRunName = false;
   wizardState.selectedFile = null;
   const fileInput = getInputElement('csv-file-input');
   if (fileInput) {
     fileInput.value = '';
   }
   resetDropzoneVisual();
+  setControlValue('run-name-input', '');
   setControlValue('sheet-url-input', '');
   setControlValue('sheet-tab-input', '');
   setSourceMode('csv', false);
@@ -3558,7 +3828,82 @@ function syncStep1BindingUi(): void {
     head.appendChild(
       createEl('span', {className: 'pill pill-info'}, 'BOUND TO RUN'),
     );
-    head.appendChild(createEl('strong', {}, runMeta.runId));
+    if (wizardState.editingRunName) {
+      const editRow = createEl('div', {className: 'bound-name-edit-row'});
+      const nameInput = document.createElement('input');
+      nameInput.type = 'text';
+      nameInput.id = 'bound-run-name-input';
+      nameInput.className = 'text-input bound-name-input';
+      nameInput.maxLength = MAX_RUN_NAME_LENGTH;
+      nameInput.placeholder = 'Display name (blank falls back to run ID)';
+      nameInput.value = runMeta.runName;
+      nameInput.addEventListener('keydown', (ev) => {
+        if (ev.key === 'Enter') {
+          ev.preventDefault();
+          void handleSaveRunName(nameInput.value);
+        } else if (ev.key === 'Escape') {
+          ev.preventDefault();
+          wizardState.editingRunName = false;
+          syncStep1BindingUi();
+        }
+      });
+      const saveNameBtn = createEl(
+        'button',
+        {
+          type: 'button',
+          id: 'save-run-name-btn',
+          className: 'btn btn-primary btn-sm',
+        },
+        'Save',
+      );
+      saveNameBtn.addEventListener('click', () => {
+        void handleSaveRunName(nameInput.value);
+      });
+      const cancelNameBtn = createEl(
+        'button',
+        {
+          type: 'button',
+          id: 'cancel-run-name-btn',
+          className: 'btn btn-secondary btn-sm',
+        },
+        'Cancel',
+      );
+      cancelNameBtn.addEventListener('click', () => {
+        wizardState.editingRunName = false;
+        syncStep1BindingUi();
+      });
+      editRow.appendChild(nameInput);
+      editRow.appendChild(saveNameBtn);
+      editRow.appendChild(cancelNameBtn);
+      head.appendChild(editRow);
+      head.appendChild(
+        createEl('code', {className: 'run-id-tag'}, runMeta.runId),
+      );
+    } else {
+      head.appendChild(
+        createEl('strong', {}, runMeta.runName || runMeta.runId),
+      );
+      if (runMeta.runName) {
+        head.appendChild(
+          createEl('code', {className: 'run-id-tag'}, runMeta.runId),
+        );
+      }
+      const editNameBtn = createEl(
+        'button',
+        {
+          type: 'button',
+          id: 'edit-run-name-btn',
+          className: 'btn btn-ghost btn-sm',
+        },
+        'Edit Name',
+      );
+      editNameBtn.addEventListener('click', () => {
+        wizardState.editingRunName = true;
+        syncStep1BindingUi();
+        getInputElement('bound-run-name-input')?.focus();
+      });
+      head.appendChild(editNameBtn);
+    }
     if (configDirty) {
       head.appendChild(
         createEl(
@@ -3659,7 +4004,9 @@ function syncStep1BindingUi(): void {
 
 function hydrateStep1FromRun(runMeta: RunMetadata): void {
   wizardState.activeRunMeta = runMeta;
+  wizardState.editingRunName = false;
   wizardState.selectedFile = null;
+  setControlValue('run-name-input', '');
   const fileInput = getInputElement('csv-file-input');
   if (fileInput) {
     fileInput.value = '';
@@ -3748,6 +4095,62 @@ async function handleSaveRunConfig(): Promise<void> {
     renderRunSelector(runs);
   }
   showToast(`Saved configuration to ${runId}.`, 'success');
+}
+
+async function handleSaveRunName(rawValue: string): Promise<void> {
+  const runId = wizardState.activeRunId;
+  if (!runId) return;
+  const trimmed = rawValue.trim();
+  if (trimmed.length > MAX_RUN_NAME_LENGTH) {
+    showToast(
+      `Run name must be ${MAX_RUN_NAME_LENGTH} characters or fewer.`,
+      'error',
+    );
+    return;
+  }
+  if (CONTROL_CHARS_INLINE_RE.test(trimmed)) {
+    showToast('Run name must not contain control characters.', 'error');
+    return;
+  }
+  const saveBtn = getButtonElement('save-run-name-btn');
+  if (saveBtn) {
+    saveBtn.disabled = true;
+    saveBtn.textContent = 'Saving...';
+  }
+  let payload: Map<string, unknown>;
+  try {
+    payload = await apiFetch(`/api/runs/${encodeURIComponent(runId)}/name`, {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({run_name: trimmed}),
+    });
+  } catch (err) {
+    showToast(`Failed updating run name: ${readErrorMessage(err)}`, 'error');
+    if (saveBtn) {
+      saveBtn.disabled = false;
+      saveBtn.textContent = 'Save';
+    }
+    return;
+  }
+  if (wizardState.activeRunId !== runId) return;
+  const runMap = readMapOrNull(payload, 'run');
+  if (runMap != null) {
+    const updatedRun = parseRunMetadata(runMap);
+    wizardState.activeRunMeta = updatedRun;
+    renderGaps(updatedRun);
+  }
+  wizardState.editingRunName = false;
+  syncStep1BindingUi();
+  const runs = await fetchRunsOrEmpty();
+  if (wizardState.activeRunId === runId) {
+    renderRunSelector(runs);
+  }
+  showToast(
+    trimmed
+      ? `Renamed run to "${trimmed}".`
+      : `Cleared custom name for ${runId}.`,
+    'success',
+  );
 }
 
 async function loadRun(runId: string): Promise<void> {
@@ -4486,6 +4889,838 @@ function setSelectedFile(file: File): void {
   }
 }
 
+function findSelectedPromptCategory(): EditablePromptCategory | null {
+  const pm = wizardState.promptModal;
+  if (pm.selectedTarget === 'upscale') return null;
+  for (const cat of pm.categories) {
+    if (cat.draftId === pm.selectedTarget || cat.key === pm.selectedTarget) {
+      return cat;
+    }
+  }
+  return null;
+}
+
+function hydratePromptModalFromResponse(
+  payload: ReadonlyMap<string, unknown>,
+  preferredTarget = '',
+): void {
+  const pm = wizardState.promptModal;
+  const promptsMap = readMapOrNull(payload, 'prompts');
+  const defaultsMap = readMapOrNull(payload, 'defaults');
+  if (promptsMap != null) {
+    const parsed = parsePromptConfig(promptsMap);
+    pm.upscalePrompt = parsed.upscalePrompt;
+    pm.categories = parsed.categories.map((cat) =>
+      toEditablePromptCategory(cat),
+    );
+  }
+  if (defaultsMap != null) {
+    pm.defaults = parsePromptConfig(defaultsMap);
+  }
+  pm.confirmAction = null;
+  pm.errorMessage = '';
+
+  const candidate = preferredTarget || pm.selectedTarget || 'upscale';
+  if (
+    candidate === 'upscale' ||
+    pm.categories.some(
+      (cat) => cat.draftId === candidate || cat.key === candidate,
+    )
+  ) {
+    pm.selectedTarget = candidate;
+  } else {
+    pm.selectedTarget = 'upscale';
+  }
+}
+
+function closePromptsModal(): void {
+  const pm = wizardState.promptModal;
+  pm.open = false;
+  pm.confirmAction = null;
+  pm.errorMessage = '';
+  document.getElementById('prompts-modal')?.classList.add('hidden');
+}
+
+function renderPromptsError(): void {
+  const banner = document.getElementById('prompts-error-banner');
+  if (!banner) return;
+  const msg = wizardState.promptModal.errorMessage;
+  if (!msg) {
+    banner.classList.add('hidden');
+    banner.textContent = '';
+    return;
+  }
+  banner.textContent = msg;
+  banner.classList.remove('hidden');
+}
+
+function renderPromptsNav(): void {
+  const nav = document.getElementById('prompts-nav-list');
+  if (!nav) return;
+  nav.replaceChildren();
+  const pm = wizardState.promptModal;
+
+  const makeNavButton = (
+    targetId: string,
+    labelText: string,
+    badgeText = '',
+    badgeClass = 'pill pill-info',
+  ): HTMLButtonElement => {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className =
+      pm.selectedTarget === targetId
+        ? 'prompts-nav-item active'
+        : 'prompts-nav-item';
+    btn.setAttribute('data-prompt-target', targetId);
+    btn.appendChild(
+      createEl(
+        'span',
+        {className: 'prompts-nav-item-label'},
+        labelText || 'Untitled Category',
+      ),
+    );
+    if (badgeText) {
+      btn.appendChild(createEl('span', {className: badgeClass}, badgeText));
+    }
+    btn.addEventListener('click', () => {
+      pm.selectedTarget = targetId;
+      pm.confirmAction = null;
+      pm.errorMessage = '';
+      renderPromptsModal();
+    });
+    return btn;
+  };
+
+  nav.appendChild(makeNavButton('upscale', 'Main Upscale Prompt'));
+
+  const customCats = pm.categories.filter((cat) => !cat.isBuiltin);
+  if (customCats.length > 0) {
+    nav.appendChild(
+      createEl(
+        'div',
+        {className: 'prompts-nav-section-label'},
+        `Custom Categories (${customCats.length})`,
+      ),
+    );
+    for (const cat of customCats) {
+      nav.appendChild(
+        makeNavButton(cat.draftId, cat.label || 'New Category', 'Custom'),
+      );
+    }
+  }
+
+  const builtinCats = pm.categories.filter((cat) => cat.isBuiltin);
+  if (builtinCats.length > 0) {
+    nav.appendChild(
+      createEl(
+        'div',
+        {className: 'prompts-nav-section-label'},
+        `Built-in Categories (${builtinCats.length})`,
+      ),
+    );
+    for (const cat of builtinCats) {
+      nav.appendChild(
+        makeNavButton(
+          cat.draftId,
+          cat.label,
+          cat.isDefaultFallback ? 'Fallback' : '',
+          'pill pill-neutral',
+        ),
+      );
+    }
+  }
+}
+
+function buildPromptTextareaField(
+  fieldId: string,
+  labelText: string,
+  value: string,
+  placeholder: string,
+  tall: boolean,
+  hintText: string,
+  onChange: (nextVal: string) => void,
+): HTMLElement {
+  const wrap = createEl('div', {className: 'field'});
+  const head = createEl('div', {className: 'prompts-field-head'});
+  head.appendChild(createEl('label', {for: fieldId}, labelText));
+  const countEl = createEl(
+    'span',
+    {className: 'prompts-char-count'},
+    `${value.length} / ${MAX_PROMPT_CHARS}`,
+  );
+  head.appendChild(countEl);
+  wrap.appendChild(head);
+
+  const area = document.createElement('textarea');
+  area.id = fieldId;
+  area.className = tall ? 'prompts-textarea tall' : 'prompts-textarea';
+  area.maxLength = MAX_PROMPT_CHARS;
+  area.placeholder = placeholder;
+  area.value = value;
+  area.addEventListener('input', () => {
+    onChange(area.value);
+    countEl.textContent = `${area.value.length} / ${MAX_PROMPT_CHARS}`;
+  });
+  wrap.appendChild(area);
+
+  if (hintText) {
+    wrap.appendChild(
+      createEl('div', {className: 'prompts-field-hint'}, hintText),
+    );
+  }
+  return wrap;
+}
+
+function renderPromptsFooter(): void {
+  const left = document.getElementById('prompts-footer-left');
+  const saveBtn = getButtonElement('prompts-save-btn');
+  const pm = wizardState.promptModal;
+  if (saveBtn) {
+    saveBtn.disabled = pm.saving;
+    saveBtn.textContent = pm.saving ? 'Saving...' : 'Save Changes';
+  }
+  if (!left) return;
+  left.replaceChildren();
+  if (pm.confirmAction === 'reset_all') {
+    left.appendChild(
+      createEl(
+        'span',
+        {},
+        'Reset Main Upscale + all 6 built-in categories to defaults?',
+      ),
+    );
+    const okBtn = createEl(
+      'button',
+      {type: 'button', className: 'btn btn-danger btn-sm'},
+      'Confirm Reset All',
+    );
+    okBtn.addEventListener('click', () => {
+      void handleExecutePromptReset('all');
+    });
+    const cancelBtn = createEl(
+      'button',
+      {type: 'button', className: 'btn btn-secondary btn-sm'},
+      'Cancel',
+    );
+    cancelBtn.addEventListener('click', () => {
+      pm.confirmAction = null;
+      renderPromptsFooter();
+    });
+    left.appendChild(okBtn);
+    left.appendChild(cancelBtn);
+    return;
+  }
+  left.appendChild(
+    createEl(
+      'span',
+      {},
+      'Global across all runs · Edited prompts regenerate fresh images.',
+    ),
+  );
+  const resetAllBtn = createEl(
+    'button',
+    {
+      type: 'button',
+      id: 'prompts-reset-all-btn',
+      className: 'btn btn-ghost btn-sm',
+    },
+    'Reset Built-ins',
+  );
+  resetAllBtn.addEventListener('click', () => {
+    pm.confirmAction = 'reset_all';
+    renderPromptsEditor();
+    renderPromptsFooter();
+  });
+  left.appendChild(resetAllBtn);
+}
+
+function renderPromptsEditor(): void {
+  const pane = document.getElementById('prompts-editor-pane');
+  if (!pane) return;
+  pane.replaceChildren();
+  const pm = wizardState.promptModal;
+
+  if (pm.selectedTarget === 'upscale') {
+    const head = createEl('div', {className: 'prompts-editor-head'});
+    head.appendChild(createEl('h4', {}, 'Main Upscale Prompt'));
+    const resetBtn = createEl(
+      'button',
+      {
+        type: 'button',
+        id: 'prompt-reset-upscale-btn',
+        className: 'btn btn-secondary btn-sm',
+      },
+      'Reset to Default',
+    );
+    resetBtn.addEventListener('click', () => {
+      pm.confirmAction = 'reset_current';
+      renderPromptsEditor();
+      renderPromptsFooter();
+    });
+    head.appendChild(resetBtn);
+    pane.appendChild(head);
+
+    if (pm.confirmAction === 'reset_current') {
+      const strip = createEl('div', {className: 'prompts-inline-confirm'});
+      strip.appendChild(
+        createEl(
+          'span',
+          {},
+          'Reset Main Upscale Prompt to built-in default and save immediately?',
+        ),
+      );
+      const btns = createEl('div', {className: 'btn-group'});
+      const confirmBtn = createEl(
+        'button',
+        {type: 'button', className: 'btn btn-danger btn-sm'},
+        'Confirm Reset',
+      );
+      confirmBtn.addEventListener('click', () => {
+        void handleExecutePromptReset('upscale');
+      });
+      const cancelBtn = createEl(
+        'button',
+        {type: 'button', className: 'btn btn-secondary btn-sm'},
+        'Cancel',
+      );
+      cancelBtn.addEventListener('click', () => {
+        pm.confirmAction = null;
+        renderPromptsEditor();
+      });
+      btns.appendChild(confirmBtn);
+      btns.appendChild(cancelBtn);
+      strip.appendChild(btns);
+      pane.appendChild(strip);
+    }
+
+    pane.appendChild(
+      buildPromptTextareaField(
+        'prompt-upscale-textarea',
+        'Super-Resolution Prompt (Step 2A & 2B Gemini Upscaling)',
+        pm.upscalePrompt,
+        'Enter faithful product super-resolution prompt...',
+        true,
+        'Applies globally to Gemini main image upscaling across all runs (Lanczos does not use a prompt).',
+        (nextVal) => {
+          pm.upscalePrompt = nextVal;
+        },
+      ),
+    );
+    return;
+  }
+
+  const cat = findSelectedPromptCategory();
+  if (cat == null) return;
+
+  const head = createEl('div', {className: 'prompts-editor-head'});
+  const titleGroup = createEl('div', {className: 'badge-row'});
+  titleGroup.appendChild(
+    createEl('h4', {}, cat.label || 'New Custom Category'),
+  );
+  if (cat.isBuiltin) {
+    titleGroup.appendChild(
+      createEl(
+        'span',
+        {className: 'pill pill-neutral'},
+        cat.isDefaultFallback ? 'Built-in Fallback' : 'Built-in',
+      ),
+    );
+  } else {
+    titleGroup.appendChild(
+      createEl('span', {className: 'pill pill-info'}, 'Custom Priority'),
+    );
+  }
+  head.appendChild(titleGroup);
+
+  if (cat.isBuiltin) {
+    const resetBtn = createEl(
+      'button',
+      {
+        type: 'button',
+        id: 'prompt-reset-category-btn',
+        className: 'btn btn-secondary btn-sm',
+      },
+      'Reset to Default',
+    );
+    resetBtn.addEventListener('click', () => {
+      pm.confirmAction = 'reset_current';
+      renderPromptsEditor();
+      renderPromptsFooter();
+    });
+    head.appendChild(resetBtn);
+  } else {
+    const deleteBtn = createEl(
+      'button',
+      {
+        type: 'button',
+        id: 'prompt-delete-category-btn',
+        className: 'btn btn-danger-ghost btn-sm',
+      },
+      'Delete Category',
+    );
+    deleteBtn.addEventListener('click', () => {
+      pm.confirmAction = 'delete';
+      renderPromptsEditor();
+      renderPromptsFooter();
+    });
+    head.appendChild(deleteBtn);
+  }
+  pane.appendChild(head);
+
+  if (pm.confirmAction === 'reset_current' && cat.isBuiltin) {
+    const strip = createEl('div', {className: 'prompts-inline-confirm'});
+    strip.appendChild(
+      createEl(
+        'span',
+        {},
+        `Reset "${cat.label}" keywords and prompts to built-in defaults and save immediately?`,
+      ),
+    );
+    const btns = createEl('div', {className: 'btn-group'});
+    const confirmBtn = createEl(
+      'button',
+      {type: 'button', className: 'btn btn-danger btn-sm'},
+      'Confirm Reset',
+    );
+    confirmBtn.addEventListener('click', () => {
+      void handleExecutePromptReset(cat.key);
+    });
+    const cancelBtn = createEl(
+      'button',
+      {type: 'button', className: 'btn btn-secondary btn-sm'},
+      'Cancel',
+    );
+    cancelBtn.addEventListener('click', () => {
+      pm.confirmAction = null;
+      renderPromptsEditor();
+    });
+    btns.appendChild(confirmBtn);
+    btns.appendChild(cancelBtn);
+    strip.appendChild(btns);
+    pane.appendChild(strip);
+  } else if (pm.confirmAction === 'delete' && !cat.isBuiltin) {
+    const strip = createEl('div', {className: 'prompts-inline-confirm'});
+    strip.appendChild(
+      createEl(
+        'span',
+        {},
+        `Remove custom category "${cat.label || 'New Category'}"? Click Save Changes to persist.`,
+      ),
+    );
+    const btns = createEl('div', {className: 'btn-group'});
+    const confirmBtn = createEl(
+      'button',
+      {type: 'button', className: 'btn btn-danger btn-sm'},
+      'Confirm Delete',
+    );
+    confirmBtn.addEventListener('click', () => {
+      pm.categories = pm.categories.filter(
+        (entry) => entry.draftId !== cat.draftId,
+      );
+      pm.selectedTarget = pm.categories[0]?.draftId ?? 'upscale';
+      pm.confirmAction = null;
+      pm.errorMessage = '';
+      renderPromptsModal();
+    });
+    const cancelBtn = createEl(
+      'button',
+      {type: 'button', className: 'btn btn-secondary btn-sm'},
+      'Cancel',
+    );
+    cancelBtn.addEventListener('click', () => {
+      pm.confirmAction = null;
+      renderPromptsEditor();
+    });
+    btns.appendChild(confirmBtn);
+    btns.appendChild(cancelBtn);
+    strip.appendChild(btns);
+    pane.appendChild(strip);
+  }
+
+  if (cat.isNew) {
+    const copyField = createEl('div', {className: 'field'});
+    copyField.appendChild(
+      createEl(
+        'label',
+        {for: 'prompt-copy-from-select'},
+        'Copy prompts from...',
+      ),
+    );
+    const select = document.createElement('select');
+    select.id = 'prompt-copy-from-select';
+    select.className = 'select-input';
+    const placeholderOpt = document.createElement('option');
+    placeholderOpt.value = '';
+    placeholderOpt.textContent =
+      '-- Select an existing category to pre-fill --';
+    select.appendChild(placeholderOpt);
+    for (const sourceCat of pm.categories) {
+      if (sourceCat.draftId === cat.draftId) continue;
+      const opt = document.createElement('option');
+      opt.value = sourceCat.draftId;
+      opt.textContent = sourceCat.label || sourceCat.key;
+      select.appendChild(opt);
+    }
+    select.addEventListener('change', () => {
+      const picked = pm.categories.find(
+        (entry) => entry.draftId === select.value,
+      );
+      if (!picked) return;
+      cat.lifestyle = picked.lifestyle;
+      cat.additional1 = picked.additional1;
+      cat.additional2 = picked.additional2;
+      cat.additional3 = picked.additional3;
+      renderPromptsEditor();
+    });
+    copyField.appendChild(select);
+    pane.appendChild(copyField);
+  }
+
+  const nameField = createEl('div', {className: 'field'});
+  nameField.appendChild(
+    createEl('label', {for: 'prompt-cat-label-input'}, 'Category Name'),
+  );
+  const nameInput = document.createElement('input');
+  nameInput.type = 'text';
+  nameInput.id = 'prompt-cat-label-input';
+  nameInput.className = 'text-input';
+  nameInput.maxLength = MAX_CATEGORY_LABEL_CHARS;
+  nameInput.placeholder = 'e.g. Luxury Watches & Fine Jewelry';
+  nameInput.value = cat.label;
+  nameInput.addEventListener('input', () => {
+    cat.label = nameInput.value;
+    const navBtn = document.querySelector(
+      `[data-prompt-target="${cat.draftId}"] .prompts-nav-item-label`,
+    );
+    if (navBtn) {
+      navBtn.textContent = cat.label.trim() || 'Untitled Category';
+    }
+  });
+  nameField.appendChild(nameInput);
+  pane.appendChild(nameField);
+
+  const kwField = createEl('div', {className: 'field'});
+  kwField.appendChild(
+    createEl(
+      'label',
+      {for: 'prompt-cat-keywords-input'},
+      'GPC Match Keywords / IDs (comma-separated)',
+    ),
+  );
+  if (cat.isDefaultFallback) {
+    kwField.appendChild(
+      createEl(
+        'div',
+        {className: 'prompts-field-hint'},
+        'Default fallback category — automatically receives every item whose google_product_category does not match a custom or other built-in category.',
+      ),
+    );
+  } else {
+    const kwInput = document.createElement('input');
+    kwInput.type = 'text';
+    kwInput.id = 'prompt-cat-keywords-input';
+    kwInput.className = 'text-input';
+    kwInput.placeholder = 'e.g. 201, watches, luxury timepieces, chronographs';
+    kwInput.value = cat.keywordsText;
+    kwInput.addEventListener('input', () => {
+      cat.keywordsText = kwInput.value;
+    });
+    kwField.appendChild(kwInput);
+    kwField.appendChild(
+      createEl(
+        'div',
+        {className: 'prompts-field-hint'},
+        'Matches against google_product_category only (case-insensitive path substrings or exact numeric GPC IDs). Custom categories always take priority over built-in categories.',
+      ),
+    );
+  }
+  pane.appendChild(kwField);
+
+  pane.appendChild(
+    buildPromptTextareaField(
+      'prompt-cat-lifestyle-textarea',
+      'Lifestyle Prompt (Required)',
+      cat.lifestyle,
+      'Describe the lifestyle scene for {category_context}...',
+      true,
+      'Use {category_context} to insert the item resolved Google Product Category.',
+      (nextVal) => {
+        cat.lifestyle = nextVal;
+      },
+    ),
+  );
+
+  pane.appendChild(
+    buildPromptTextareaField(
+      'prompt-cat-add1-textarea',
+      'Additional Image Prompt 1 (Required)',
+      cat.additional1,
+      'Primary studio angle prompt for {category_context}...',
+      false,
+      '',
+      (nextVal) => {
+        cat.additional1 = nextVal;
+      },
+    ),
+  );
+
+  pane.appendChild(
+    buildPromptTextareaField(
+      'prompt-cat-add2-textarea',
+      'Additional Image Prompt 2 (Optional)',
+      cat.additional2,
+      'Optional second distinct studio angle...',
+      false,
+      '',
+      (nextVal) => {
+        cat.additional2 = nextVal;
+      },
+    ),
+  );
+
+  pane.appendChild(
+    buildPromptTextareaField(
+      'prompt-cat-add3-textarea',
+      'Additional Image Prompt 3 (Optional)',
+      cat.additional3,
+      'Optional third distinct studio angle...',
+      false,
+      '',
+      (nextVal) => {
+        cat.additional3 = nextVal;
+      },
+    ),
+  );
+}
+
+function renderPromptsModal(): void {
+  renderPromptsError();
+  renderPromptsNav();
+  renderPromptsEditor();
+  renderPromptsFooter();
+}
+
+async function openPromptsModal(focusCategoryKey = ''): Promise<void> {
+  const modal = document.getElementById('prompts-modal');
+  if (!modal) return;
+  const pm = wizardState.promptModal;
+  pm.errorMessage = '';
+  pm.confirmAction = null;
+
+  let payload: Map<string, unknown>;
+  try {
+    payload = await apiFetch('/api/prompts');
+  } catch (err) {
+    showToast(
+      `Failed loading prompt templates: ${readErrorMessage(err)}`,
+      'error',
+    );
+    return;
+  }
+
+  hydratePromptModalFromResponse(payload, focusCategoryKey || 'upscale');
+  pm.open = true;
+  renderPromptsModal();
+  modal.classList.remove('hidden');
+}
+
+function handleAddNewPromptCategory(): void {
+  const pm = wizardState.promptModal;
+  if (pm.categories.length >= MAX_PROMPT_CATEGORIES) {
+    pm.errorMessage = `Maximum ${MAX_PROMPT_CATEGORIES} categories allowed.`;
+    renderPromptsError();
+    return;
+  }
+  const draftId = `new_cat_${pm.nextDraftCounter++}`;
+  const draft: EditablePromptCategory = {
+    draftId,
+    key: '',
+    label: '',
+    isBuiltin: false,
+    isDefaultFallback: false,
+    isNew: true,
+    keywordsText: '',
+    lifestyle: '',
+    additional1: '',
+    additional2: '',
+    additional3: '',
+  };
+  pm.categories.unshift(draft);
+  pm.selectedTarget = draftId;
+  pm.confirmAction = null;
+  pm.errorMessage = '';
+  renderPromptsModal();
+  getInputElement('prompt-cat-label-input')?.focus();
+}
+
+function applyRefreshedRunFromPromptResponse(
+  payload: ReadonlyMap<string, unknown>,
+): void {
+  const runMap = readMapOrNull(payload, 'run');
+  if (runMap == null) return;
+  const updatedRun = parseRunMetadata(runMap);
+  if (updatedRun.runId && updatedRun.runId === wizardState.activeRunId) {
+    wizardState.activeRunMeta = updatedRun;
+    renderGaps(updatedRun);
+    syncStep1BindingUi();
+  }
+}
+
+function mergePromptResetIntoDrafts(
+  currentUpscale: string,
+  currentCategories: readonly EditablePromptCategory[],
+  serverPrompts: PromptConfig,
+  target: string,
+): {
+  readonly upscalePrompt: string;
+  readonly categories: EditablePromptCategory[];
+} {
+  if (target === 'upscale') {
+    return {
+      upscalePrompt: serverPrompts.upscalePrompt,
+      categories: currentCategories.map((cat) => ({...cat})),
+    };
+  }
+  if (target === 'all') {
+    const serverBuiltins = new Map<string, EditablePromptCategory>();
+    for (const cat of serverPrompts.categories) {
+      if (cat.isBuiltin) {
+        serverBuiltins.set(cat.key, toEditablePromptCategory(cat));
+      }
+    }
+    const merged: EditablePromptCategory[] = [];
+    for (const cat of currentCategories) {
+      if (cat.isBuiltin) {
+        const replacement = serverBuiltins.get(cat.key);
+        merged.push(replacement ?? {...cat});
+      } else {
+        merged.push({...cat});
+      }
+    }
+    return {
+      upscalePrompt: serverPrompts.upscalePrompt,
+      categories: merged,
+    };
+  }
+  const serverTarget = serverPrompts.categories.find(
+    (cat) => cat.key === target,
+  );
+  if (!serverTarget) {
+    return {
+      upscalePrompt: currentUpscale,
+      categories: currentCategories.map((cat) => ({...cat})),
+    };
+  }
+  return {
+    upscalePrompt: currentUpscale,
+    categories: currentCategories.map((cat) =>
+      cat.key === target ? toEditablePromptCategory(serverTarget) : {...cat},
+    ),
+  };
+}
+
+async function handleSavePrompts(): Promise<void> {
+  const pm = wizardState.promptModal;
+  if (pm.saving) return;
+  const built = buildPromptSavePayload(
+    pm.upscalePrompt,
+    pm.categories,
+    wizardState.activeRunId,
+  );
+  if (built.error || built.payload == null) {
+    pm.errorMessage = built.error || 'Please fix validation errors.';
+    renderPromptsError();
+    return;
+  }
+
+  pm.saving = true;
+  pm.errorMessage = '';
+  renderPromptsError();
+  renderPromptsFooter();
+
+  try {
+    const payload = await apiFetch('/api/prompts', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify(built.payload),
+    });
+    hydratePromptModalFromResponse(payload);
+    applyRefreshedRunFromPromptResponse(payload);
+    const skipped = readString(payload, 'run_refresh_skipped');
+    closePromptsModal();
+    showToast(
+      skipped === 'probing'
+        ? 'Global prompt templates saved. Active run will apply them when probing finishes.'
+        : 'Global prompt templates saved.',
+      'success',
+    );
+  } catch (err) {
+    pm.errorMessage =
+      readErrorMessage(err) || 'Failed saving prompt templates.';
+    renderPromptsError();
+  } finally {
+    pm.saving = false;
+    renderPromptsFooter();
+  }
+}
+
+async function handleExecutePromptReset(target: string): Promise<void> {
+  const pm = wizardState.promptModal;
+  if (pm.saving) return;
+  pm.saving = true;
+  pm.errorMessage = '';
+  renderPromptsError();
+  renderPromptsFooter();
+  try {
+    const payload = await apiFetch('/api/prompts/reset', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({
+        target,
+        active_run_id: wizardState.activeRunId || null,
+      }),
+    });
+    const promptsMap = readMapOrNull(payload, 'prompts');
+    const defaultsMap = readMapOrNull(payload, 'defaults');
+    if (defaultsMap != null) {
+      pm.defaults = parsePromptConfig(defaultsMap);
+    }
+    if (promptsMap != null) {
+      const serverPrompts = parsePromptConfig(promptsMap);
+      const merged = mergePromptResetIntoDrafts(
+        pm.upscalePrompt,
+        pm.categories,
+        serverPrompts,
+        target,
+      );
+      pm.upscalePrompt = merged.upscalePrompt;
+      pm.categories = merged.categories;
+    }
+    pm.confirmAction = null;
+    pm.errorMessage = '';
+    applyRefreshedRunFromPromptResponse(payload);
+    renderPromptsModal();
+    const skipped = readString(payload, 'run_refresh_skipped');
+    const baseMsg =
+      target === 'all'
+        ? 'Reset built-in prompts to defaults.'
+        : 'Reset prompt template to default.';
+    showToast(
+      skipped === 'probing'
+        ? `${baseMsg} Active run will apply changes when probing finishes.`
+        : baseMsg,
+      'success',
+    );
+  } catch (err) {
+    pm.errorMessage = readErrorMessage(err) || 'Failed resetting prompts.';
+    renderPromptsError();
+  } finally {
+    pm.saving = false;
+    renderPromptsFooter();
+  }
+}
+
 function bindEvents(): void {
   for (const button of document.querySelectorAll('.step-tab')) {
     button.addEventListener('click', () => {
@@ -4504,6 +5739,37 @@ function bindEvents(): void {
       setSourceMode(mode);
     });
   }
+
+  document.getElementById('open-prompts-btn')?.addEventListener('click', () => {
+    void openPromptsModal('upscale');
+  });
+  document
+    .getElementById('edit-prompts-gap-btn')
+    ?.addEventListener('click', () => {
+      void openPromptsModal('upscale');
+    });
+  document
+    .getElementById('prompts-close-btn')
+    ?.addEventListener('click', closePromptsModal);
+  document
+    .getElementById('prompts-cancel-btn')
+    ?.addEventListener('click', closePromptsModal);
+  document
+    .getElementById('prompts-new-cat-btn')
+    ?.addEventListener('click', handleAddNewPromptCategory);
+  document.getElementById('prompts-save-btn')?.addEventListener('click', () => {
+    void handleSavePrompts();
+  });
+  document.getElementById('prompts-modal')?.addEventListener('click', (ev) => {
+    if (ev.target instanceof HTMLElement && ev.target.id === 'prompts-modal') {
+      closePromptsModal();
+    }
+  });
+  document.addEventListener('keydown', (ev) => {
+    if (ev.key === 'Escape' && wizardState.promptModal.open) {
+      closePromptsModal();
+    }
+  });
 
   document
     .getElementById('toggle-schema-btn')
@@ -4664,6 +5930,7 @@ export const TEST_ONLY = {
   batchStageToMeta,
   buildBatchConsoleUrlsFromStep,
   buildCanonicalSheetUrl,
+  buildPromptSavePayload,
   buildUpdatedUrlSearch,
   buildWorkerConsoleLinks,
   clearAllTimers,
@@ -4673,10 +5940,13 @@ export const TEST_ONLY = {
   formatBytes,
   formatClockTime,
   formatDuration,
+  formatGapRunSubtitle,
+  formatRunSelectOptionLabel,
   formatShortTimestamp,
   hasModifiedInputSource,
   hasUnsavedConfigChanges,
   mergeExportSummaryWithPersistedJobs,
+  mergePromptResetIntoDrafts,
   parseBatchWorkers,
   parseExportSummary,
   parseGapAuditSummary,
@@ -4684,6 +5954,8 @@ export const TEST_ONLY = {
   parsePilotUpscale,
   parsePositiveInt,
   parseProgressResponse,
+  parsePromptCategory,
+  parsePromptConfig,
   parseRunDetail,
   parseRunList,
   parseRunMetadata,
@@ -4701,6 +5973,8 @@ export const TEST_ONLY = {
   sanitizeGoogleSheetUrl,
   sanitizeInputArtifactPath,
   scheduleBatchStagePoll,
+  splitKeywordInput,
+  toEditablePromptCategory,
   toFieldMap,
   wizardState,
 };

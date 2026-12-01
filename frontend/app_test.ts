@@ -115,7 +115,12 @@ describe('response parsers', () => {
       },
     ]);
     const runs = TEST_ONLY.parseRunList([
-      {run_id: 'run-20261127-01', valid_rows: 100, target_size: '1500x1500'},
+      {
+        run_id: 'run-20261127-01',
+        run_name: 'Q4 Catalog',
+        valid_rows: 100,
+        target_size: '1500x1500',
+      },
     ]);
 
     assert.deepEqual(config, {
@@ -132,7 +137,12 @@ describe('response parsers', () => {
       },
     ]);
     assert.deepEqual(runs, [
-      {runId: 'run-20261127-01', validRows: 100, targetSize: '1500x1500'},
+      {
+        runId: 'run-20261127-01',
+        runName: 'Q4 Catalog',
+        validRows: 100,
+        targetSize: '1500x1500',
+      },
     ]);
   });
 
@@ -196,7 +206,13 @@ describe('response parsers', () => {
         estimated_pilot_online_usd: 0.67,
         estimated_total_batch_usd: 3.42,
       },
-      profile_distribution: [{label: 'Furniture & Home', count: 40}],
+      profile_distribution: [
+        {
+          profile: 'furniture_home_garden',
+          label: 'Furniture & Home',
+          count: 40,
+        },
+      ],
     });
 
     const gaps = TEST_ONLY.parseGapAuditSummary(payload);
@@ -206,7 +222,7 @@ describe('response parsers', () => {
     assert.equal(gaps.estimatedPilotOnlineUsd, 0.67);
     assert.equal(gaps.estimatedTotalBatchUsd, 3.42);
     assert.deepEqual(gaps.profileDistribution, [
-      {label: 'Furniture & Home', count: 40},
+      {profile: 'furniture_home_garden', label: 'Furniture & Home', count: 40},
     ]);
   });
 
@@ -915,5 +931,227 @@ describe('Step 1 run input & configuration binding helpers', () => {
       TEST_ONLY.hasModifiedInputSource(meta, 'csv', true, '', ''),
       true,
     );
+  });
+});
+
+describe('run display naming and global prompt config helpers', () => {
+  it('formats run selector labels and gap subtitles with optional run_name', () => {
+    assert.equal(
+      TEST_ONLY.formatRunSelectOptionLabel({
+        runId: 'run-20261201-01',
+        runName: 'Holiday Catalog',
+        validRows: 50,
+        targetSize: '1500x1500',
+      }),
+      'Holiday Catalog (run-20261201-01 · 50 SKUs · 1500x1500)',
+    );
+    assert.equal(
+      TEST_ONLY.formatRunSelectOptionLabel({
+        runId: 'run-20261201-01',
+        runName: '',
+        validRows: 50,
+        targetSize: '1500x1500',
+      }),
+      'run-20261201-01 (50 SKUs · 1500x1500)',
+    );
+
+    const namedMeta = TEST_ONLY.parseRunMetadata(
+      TEST_ONLY.toFieldMap({
+        run_id: 'run-20261201-01',
+        run_name: 'Holiday Catalog',
+        source_label: 'CSV Upload: feed.csv',
+        target_w: 1500,
+        target_h: 1500,
+        fit_mode: 'pad',
+        upscale_model: 'gemini-3.1-flash-lite-image',
+        generation_model: 'gemini-3.1-flash-lite-image',
+        probed: true,
+      }),
+    );
+    assert.equal(namedMeta.runName, 'Holiday Catalog');
+    assert.equal(
+      TEST_ONLY.formatGapRunSubtitle(namedMeta),
+      'Holiday Catalog (run-20261201-01) · CSV Upload: feed.csv · Target 1500x1500 (pad)',
+    );
+  });
+
+  it('parses prompt config, splits/deduplicates keywords, and validates payloads', () => {
+    assert.deepEqual(
+      TEST_ONLY.splitKeywordInput(' 469, Skin Care, skin care\n178 , , '),
+      ['469', 'Skin Care', '178'],
+    );
+
+    const parsed = TEST_ONLY.parsePromptConfig(
+      TEST_ONLY.toFieldMap({
+        upscale_prompt: 'Faithful upscale prompt',
+        categories: [
+          {
+            key: 'general_retail',
+            label: 'General Retail',
+            is_builtin: true,
+            is_default_fallback: true,
+            keywords: [],
+            lifestyle: 'Lifestyle {category_context}',
+            additional: ['Angle 1', 'Angle 2'],
+          },
+        ],
+      }),
+    );
+    assert.equal(parsed.upscalePrompt, 'Faithful upscale prompt');
+    assert.equal(parsed.categories.length, 1);
+    assert.equal(parsed.categories[0]?.isDefaultFallback, true);
+
+    const editable = parsed.categories.map((c) =>
+      TEST_ONLY.toEditablePromptCategory(c),
+    );
+    const okBuild = TEST_ONLY.buildPromptSavePayload(
+      'Faithful upscale prompt',
+      editable,
+      'run-01',
+    );
+    assert.equal(okBuild.error, '');
+    assert.notEqual(okBuild.payload, null);
+
+    // Custom category without keywords must fail client validation.
+    const badCustom = TEST_ONLY.buildPromptSavePayload(
+      'Faithful upscale prompt',
+      [
+        {
+          draftId: 'new_1',
+          key: '',
+          label: 'Luxury Watches',
+          isBuiltin: false,
+          isDefaultFallback: false,
+          isNew: true,
+          keywordsText: '   ',
+          lifestyle: 'Place watch on stone',
+          additional1: 'Studio angle 1',
+          additional2: '',
+          additional3: '',
+        },
+        ...editable,
+      ],
+      '',
+    );
+    assert.match(badCustom.error, /requires at least one GPC match keyword/i);
+    assert.equal(badCustom.payload, null);
+
+    // Empty Additional Prompt 1 must fail validation.
+    const missingAdd1 = TEST_ONLY.buildPromptSavePayload(
+      'Faithful upscale prompt',
+      [
+        {
+          draftId: 'new_2',
+          key: '',
+          label: 'Watches',
+          isBuiltin: false,
+          isDefaultFallback: false,
+          isNew: true,
+          keywordsText: '201, watches',
+          lifestyle: 'Place watch on stone',
+          additional1: ' ',
+          additional2: 'Optional angle 2',
+          additional3: '',
+        },
+      ],
+      '',
+    );
+    assert.match(missingAdd1.error, /Additional Image Prompt 1 is required/i);
+    assert.equal(missingAdd1.payload, null);
+  });
+
+  it('preserves other unsaved modal edits and new drafts on single-target reset', () => {
+    const currentCategories = [
+      {
+        draftId: 'new_cat_1',
+        key: '',
+        label: 'Unsaved Custom Draft',
+        isBuiltin: false,
+        isDefaultFallback: false,
+        isNew: true,
+        keywordsText: 'wine',
+        lifestyle: 'Draft lifestyle',
+        additional1: 'Draft angle 1',
+        additional2: '',
+        additional3: '',
+      },
+      {
+        draftId: 'apparel_accessories',
+        key: 'apparel_accessories',
+        label: 'Edited Apparel',
+        isBuiltin: true,
+        isDefaultFallback: false,
+        isNew: false,
+        keywordsText: 'apparel',
+        lifestyle: 'Edited apparel lifestyle',
+        additional1: 'Edited apparel studio',
+        additional2: '',
+        additional3: '',
+      },
+      {
+        draftId: 'general_retail',
+        key: 'general_retail',
+        label: 'Edited General',
+        isBuiltin: true,
+        isDefaultFallback: true,
+        isNew: false,
+        keywordsText: '',
+        lifestyle: 'Edited general lifestyle',
+        additional1: 'Edited general studio',
+        additional2: '',
+        additional3: '',
+      },
+    ];
+    const serverPrompts = {
+      upscalePrompt: 'Default Upscale',
+      categories: [
+        {
+          key: 'apparel_accessories',
+          label: 'Apparel, Footwear, Bags & Accessories',
+          isBuiltin: true,
+          isDefaultFallback: false,
+          keywords: ['apparel & accessories'],
+          lifestyle: 'Default apparel lifestyle',
+          additional: ['Default apparel studio'],
+        },
+        {
+          key: 'general_retail',
+          label: 'General Retail',
+          isBuiltin: true,
+          isDefaultFallback: true,
+          keywords: [],
+          lifestyle: 'Default general lifestyle',
+          additional: ['Default general studio'],
+        },
+      ],
+    };
+
+    // Resetting a single built-in preserves unsaved upscale prompt, new draft,
+    // and edits to other built-in categories.
+    const singleReset = TEST_ONLY.mergePromptResetIntoDrafts(
+      'Unsaved Upscale Edit',
+      currentCategories,
+      serverPrompts,
+      'apparel_accessories',
+    );
+    assert.equal(singleReset.upscalePrompt, 'Unsaved Upscale Edit');
+    assert.equal(singleReset.categories.length, 3);
+    assert.equal(singleReset.categories[0]?.label, 'Unsaved Custom Draft');
+    assert.equal(
+      singleReset.categories[1]?.label,
+      'Apparel, Footwear, Bags & Accessories',
+    );
+    assert.equal(singleReset.categories[2]?.label, 'Edited General');
+
+    // Resetting upscale only preserves all category edits and drafts.
+    const upscaleReset = TEST_ONLY.mergePromptResetIntoDrafts(
+      'Unsaved Upscale Edit',
+      currentCategories,
+      serverPrompts,
+      'upscale',
+    );
+    assert.equal(upscaleReset.upscalePrompt, 'Default Upscale');
+    assert.equal(upscaleReset.categories[0]?.label, 'Unsaved Custom Draft');
+    assert.equal(upscaleReset.categories[1]?.label, 'Edited Apparel');
   });
 });
