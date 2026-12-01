@@ -19,6 +19,8 @@ import os
 import re
 import threading
 import time
+from typing import Any
+import unicodedata
 
 from fastapi import HTTPException
 from fastapi import Request
@@ -28,8 +30,10 @@ from starlette.responses import JSONResponse
 from starlette.responses import Response
 
 MAX_CSV_UPLOAD_BYTES = 10 * 1024 * 1024  # 10 MB upload limit.
+MAX_RUN_NAME_LENGTH = 100
 ALLOWED_UPLOAD_EXTENSIONS = frozenset({".csv", ".tsv"})
 RUN_ID_RE = re.compile(r"^[a-zA-Z0-9_-]{4,64}$")
+_CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]")
 ALLOWED_ARTIFACT_PREFIXES = (
     "inputs/",
     "pilot_qa/",
@@ -117,12 +121,12 @@ class SlidingWindowRateLimiter:
 class RateLimitMiddleware(BaseHTTPMiddleware):
   """Applies sliding-window rate limiting to /api/ routes."""
 
-  def __init__(self, app, limiter: SlidingWindowRateLimiter):
+  def __init__(self, app: Any, limiter: SlidingWindowRateLimiter):
     """Binds middleware to the given rate limiter."""
     super().__init__(app)
     self.limiter = limiter
 
-  async def dispatch(self, request: Request, call_next) -> Response:
+  async def dispatch(self, request: Request, call_next: Any) -> Response:
     if request.url.path.startswith("/api/") and (
         request.url.path != "/api/health"
     ):
@@ -155,6 +159,28 @@ def validate_run_id(run_id: str) -> str:
         detail=(
             "Invalid run_id. Expected 4-64 characters matching [a-zA-Z0-9_-]."
         ),
+    )
+  return cleaned
+
+
+def validate_run_name(raw_name: str | None) -> str:
+  """Validates an optional display run name (trimmed, 0-100 chars, no ctrls)."""
+  if raw_name is None:
+    return ""
+  if not isinstance(raw_name, str):
+    raise HTTPException(status_code=400, detail="run_name must be a string.")
+  if _CONTROL_CHARS_RE.search(raw_name) or any(
+      unicodedata.category(ch) in ("Cc", "Cf", "Zl", "Zp") for ch in raw_name
+  ):
+    raise HTTPException(
+        status_code=400,
+        detail="Run name must not contain control or formatting characters.",
+    )
+  cleaned = raw_name.strip()
+  if len(cleaned) > MAX_RUN_NAME_LENGTH:
+    raise HTTPException(
+        status_code=400,
+        detail=f"Run name must be {MAX_RUN_NAME_LENGTH} characters or fewer.",
     )
   return cleaned
 

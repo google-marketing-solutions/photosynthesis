@@ -23,14 +23,17 @@ import uuid
 from photosynthesis.exporter import collect_status_and_export
 from photosynthesis.gcs_store import GcsRunStore
 from photosynthesis.models import CatalogItem
-from photosynthesis.models import MODEL_FLASH_IMAGE
+from photosynthesis.models import MODEL_FLASH_LITE
 from photosynthesis.models import MODEL_LANCZOS
 from photosynthesis.models import parse_target_size
 from photosynthesis.models import VALID_GENERATION_MODELS
 from photosynthesis.models import VALID_UPSCALE_MODELS
 from photosynthesis.prober import probe_urls_concurrent
+from photosynthesis.prompts import load_prompt_config
+from photosynthesis.prompts import reroute_catalog_items
 from photosynthesis.schema import parse_csv_bytes
 from photosynthesis.schema import validate_and_normalize_rows
+from photosynthesis.taxonomy import FALLBACK_L1_GPC_MAP
 from photosynthesis.taxonomy import load_public_gpc_taxonomy
 from photosynthesis.vertex_runner import build_and_submit_vertex_batch
 from photosynthesis.vertex_runner import build_generation_task_specs
@@ -70,7 +73,10 @@ def _cmd_audit(args: argparse.Namespace) -> int:
       ),
   )
   raw_rows = _load_local_csv(args.input)
-  report = validate_and_normalize_rows(raw_rows, gpc_map=gpc_map)
+  prompt_config = load_prompt_config(store)
+  report = validate_and_normalize_rows(
+      raw_rows, gpc_map=gpc_map, prompt_config=prompt_config
+  )
   if not report.valid:
     print(json.dumps(report.to_summary_dict(), indent=2), file=sys.stderr)
     return 2
@@ -89,6 +95,7 @@ def _cmd_audit(args: argparse.Namespace) -> int:
       target_h=target_h,
       upscale_model=args.upscale_model,
       generation_model=args.generation_model,
+      prompt_config=prompt_config,
   )
   store.write_json("state/catalog.json", [it.to_dict() for it in report.items])
   run_meta = {
@@ -117,6 +124,14 @@ def _load_catalog(store: GcsRunStore) -> list[CatalogItem]:
   return [CatalogItem.from_dict(entry) for entry in raw]
 
 
+def _load_cached_taxonomy(store: GcsRunStore) -> dict[str, str]:
+  """Loads cached GPC taxonomy from root GCS, falling back to L1 map."""
+  cached = store.root_store().read_json("cache/gpc_taxonomy.json", default=None)
+  if isinstance(cached, dict) and len(cached) > 100:
+    return {str(k): str(v) for k, v in cached.items()}
+  return dict(FALLBACK_L1_GPC_MAP)
+
+
 def _cmd_pilot(args: argparse.Namespace) -> int:
   store = GcsRunStore.from_bucket_spec(
       args.bucket, run_id=args.run_id, project=args.project
@@ -127,10 +142,11 @@ def _cmd_pilot(args: argparse.Namespace) -> int:
   target_h = int(meta.get("target_h", 1500))
   fit_mode = args.fit_mode or meta.get("fit_mode", "pad")
   model_name = args.model or (
-      meta.get("upscale_model", MODEL_FLASH_IMAGE)
+      meta.get("upscale_model", MODEL_FLASH_LITE)
       if args.step == "upscale"
-      else meta.get("generation_model", MODEL_FLASH_IMAGE)
+      else meta.get("generation_model", MODEL_FLASH_LITE)
   )
+  prompt_config = load_prompt_config(store)
   vertex_client = (
       None
       if model_name == MODEL_LANCZOS
@@ -152,8 +168,10 @@ def _cmd_pilot(args: argparse.Namespace) -> int:
         target_h=target_h,
         fit_mode=fit_mode,
         pilot_count=args.count,
+        prompt_config=prompt_config,
     )
   else:
+    reroute_catalog_items(items, _load_cached_taxonomy(store), prompt_config)
     result = run_generation_pilot(
         items,
         store,
@@ -163,6 +181,7 @@ def _cmd_pilot(args: argparse.Namespace) -> int:
         target_h=target_h,
         fit_mode=fit_mode,
         pilot_count=args.count,
+        prompt_config=prompt_config,
     )
   print(json.dumps(result, indent=2))
   return 0
@@ -178,8 +197,9 @@ def _cmd_submit_batch(args: argparse.Namespace) -> int:
   target_h = int(meta.get("target_h", 1500))
   fit_mode = args.fit_mode or meta.get("fit_mode", "pad")
 
+  prompt_config = load_prompt_config(store)
   if args.step == "upscale":
-    model_name = args.model or meta.get("upscale_model", MODEL_FLASH_IMAGE)
+    model_name = args.model or meta.get("upscale_model", MODEL_FLASH_LITE)
     if model_name not in VALID_UPSCALE_MODELS:
       print(
           f"Invalid upscale model '{model_name}'. Allowed:"
@@ -188,7 +208,12 @@ def _cmd_submit_batch(args: argparse.Namespace) -> int:
       )
       return 2
     specs = build_upscale_task_specs(
-        items, target_w, target_h, scope=args.scope, max_items=args.max_items
+        items,
+        target_w,
+        target_h,
+        scope=args.scope,
+        max_items=args.max_items,
+        prompt_config=prompt_config,
     )
     if model_name == MODEL_LANCZOS:
       res = run_lanczos_batch(
@@ -204,7 +229,7 @@ def _cmd_submit_batch(args: argparse.Namespace) -> int:
       return 0
     step_tag = "step4_upscale"
   else:
-    model_name = args.model or meta.get("generation_model", MODEL_FLASH_IMAGE)
+    model_name = args.model or meta.get("generation_model", MODEL_FLASH_LITE)
     if model_name not in VALID_GENERATION_MODELS:
       print(
           f"Invalid generation model '{model_name}'. Allowed:"
@@ -212,8 +237,13 @@ def _cmd_submit_batch(args: argparse.Namespace) -> int:
           file=sys.stderr,
       )
       return 2
+    reroute_catalog_items(items, _load_cached_taxonomy(store), prompt_config)
     specs = build_generation_task_specs(
-        items, target_w, target_h, max_items=args.max_items
+        items,
+        target_w,
+        target_h,
+        max_items=args.max_items,
+        prompt_config=prompt_config,
     )
     step_tag = "step5_generate"
 
@@ -297,12 +327,12 @@ def build_parser() -> argparse.ArgumentParser:
   p_aud.add_argument("--fit-mode", default="pad", choices=["pad", "crop"])
   p_aud.add_argument(
       "--upscale-model",
-      default=MODEL_FLASH_IMAGE,
+      default=MODEL_FLASH_LITE,
       choices=list(VALID_UPSCALE_MODELS),
   )
   p_aud.add_argument(
       "--generation-model",
-      default=MODEL_FLASH_IMAGE,
+      default=MODEL_FLASH_LITE,
       choices=list(VALID_GENERATION_MODELS),
   )
 

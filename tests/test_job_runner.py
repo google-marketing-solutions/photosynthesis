@@ -26,8 +26,13 @@ from backend.job_runner import JobDispatcher
 from backend.job_runner import ProgressReporter
 from photosynthesis.gcs_store import GcsRunStore
 from photosynthesis.models import CatalogItem
+from photosynthesis.models import MODEL_FLASH_LITE
+from photosynthesis.prompts import get_default_prompt_config
+from photosynthesis.prompts import save_prompt_config
+from PIL import Image
 import pytest
 from tests.test_vertex_runner import FakeBucket
+from tests.test_vertex_runner import FakeVertexClient
 
 
 def test_progress_reporter_throttling_and_immediate_flushes():
@@ -395,3 +400,200 @@ def test_execute_action_inherits_prior_status_and_cloud_run_execution_env(
       "https://console.cloud.google.com/run/jobs/executions/details/"
       "us-central1/photosynthesis-worker-xyz99/tasks?project=test-proj"
   )
+
+
+def test_execute_action_loads_global_prompt_config_from_root_store(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+  """Verifies Cloud Run Job workers read root config/prompt_profiles.json."""
+  bucket = FakeBucket("test-stage-bucket")
+  root_store = GcsRunStore(bucket=bucket, prefix="photosynthesis")
+  run_store = GcsRunStore(
+      bucket=bucket, prefix="photosynthesis/runs/run-global-prompts"
+  )
+
+  # Save a global custom upscale prompt + custom category at root GCS.
+  cfg = get_default_prompt_config()
+  cfg["upscale_prompt"] = "GLOBAL_WORKER_UPSCALE_PROMPT_V9"
+  save_prompt_config(root_store, cfg)
+
+  run_store.write_json(
+      "state/run_meta.json",
+      {
+          "target_w": 1500,
+          "target_h": 1500,
+          "fit_mode": "pad",
+          "upscale_model": MODEL_FLASH_LITE,
+          "generation_model": MODEL_FLASH_LITE,
+      },
+  )
+  run_store.write_json(
+      "state/catalog.json",
+      [
+          CatalogItem(
+              id="SKU-CRJ",
+              title="Test Mug",
+              image_link="https://cdn.example.com/mug.jpg",
+              src_dims=[500, 500],
+              needs_upscale=True,
+          ).to_dict()
+      ],
+  )
+
+  seen_prompts: list[str] = []
+  vertex = FakeVertexClient()
+  orig_gen = vertex.models.generate_content
+
+  def _spy_gen(model: str, contents, config=None):
+    if isinstance(contents, list) and len(contents) >= 2:
+      seen_prompts.append(str(contents[1]))
+    return orig_gen(model, contents, config)
+
+  vertex.models.generate_content = _spy_gen
+  dummy_img = Image.new("RGB", (500, 500), (240, 240, 240))
+  monkeypatch.setattr(
+      "photosynthesis.vertex_runner.download_pil_rgb",
+      lambda url, sess, check_dns=True: dummy_img,
+  )
+
+  execute_action(
+      action="pilot_upscale",
+      store=run_store,
+      project="test-proj",
+      payload={"count": 1},
+      vertex_client=vertex,
+      check_dns=False,
+      throttle_sec=0.0,
+  )
+  assert seen_prompts == ["GLOBAL_WORKER_UPSCALE_PROMPT_V9"]
+
+
+def test_probe_and_generation_workers_reroute_against_latest_global_prompts(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+  """Verifies mid-probe and cross-run global custom categories are applied."""
+  bucket = FakeBucket("test-stage-bucket")
+  root_store = GcsRunStore(bucket=bucket, prefix="photosynthesis")
+  root_store.write_json(
+      "cache/gpc_taxonomy.json",
+      {
+          "499676": (
+              "Food, Beverages & Tobacco > Beverages > Alcoholic Beverages >"
+              " Wine"
+          )
+      },
+  )
+  run_store = GcsRunStore(
+      bucket=bucket, prefix="photosynthesis/runs/run-mid-probe"
+  )
+  run_store.write_json(
+      "state/run_meta.json",
+      {
+          "target_w": 1500,
+          "target_h": 1500,
+          "fit_mode": "pad",
+          "upscale_model": MODEL_FLASH_LITE,
+          "generation_model": MODEL_FLASH_LITE,
+      },
+  )
+  # Item originally routed to packaged_cpg_beauty before custom rule existed.
+  run_store.write_json(
+      "state/catalog.json",
+      [
+          CatalogItem(
+              id="SKU-WINE",
+              title="Cabernet Sauvignon",
+              image_link="https://cdn.example.com/wine.jpg",
+              gpc_raw="499676",
+              gpc_resolved=(
+                  "Food, Beverages & Tobacco > Beverages > Alcoholic Beverages"
+                  " > Wine"
+              ),
+              prompt_profile="packaged_cpg_beauty",
+          ).to_dict()
+      ],
+  )
+
+  # Simulate a user adding a custom "Wine" category WHILE probing is running.
+  def _probe_and_edit_prompts(
+      urls, existing_cache=None, check_dns=True, progress_cb=None
+  ):
+    del existing_cache, check_dns, progress_cb
+    cfg = get_default_prompt_config()
+    cfg["categories"].insert(
+        0,
+        {
+            "key": "wine_bottles",
+            "label": "Wine Bottles",
+            "keywords": ["499676"],
+            "lifestyle": "MID_PROBE_WINE_LIFESTYLE {category_context}",
+            "additional": ["MID_PROBE_WINE_STUDIO {category_context}"],
+        },
+    )
+    save_prompt_config(root_store, cfg)
+    return {u: [800, 800] for u in urls}
+
+  with mock.patch.object(
+      job_runner,
+      "probe_urls_concurrent",
+      autospec=True,
+      side_effect=_probe_and_edit_prompts,
+  ):
+    execute_action(
+        action="probe",
+        store=run_store,
+        project="test-proj",
+        check_dns=False,
+        throttle_sec=0.0,
+    )
+
+  # Probe picked up the mid-probe custom category in both catalog.json and gaps.
+  saved_meta = run_store.read_json("state/run_meta.json")
+  assert saved_meta["gaps"]["profile_distribution"] == [
+      {"profile": "wine_bottles", "label": "Wine Bottles", "count": 1}
+  ]
+  saved_cat = run_store.read_json("state/catalog.json")
+  assert saved_cat[0]["prompt_profile"] == "wine_bottles"
+
+  # Now add an even newer custom category AFTER probing without calling
+  # POST /api/prompts with this run_id, and verify pilot_generate re-routes!
+  cfg2 = get_default_prompt_config()
+  cfg2["categories"].insert(
+      0,
+      {
+          "key": "fine_wine",
+          "label": "Fine Wine",
+          "keywords": ["499676"],
+          "lifestyle": "CROSS_RUN_FINE_WINE_LIFESTYLE {category_context}",
+          "additional": ["CROSS_RUN_FINE_WINE_STUDIO {category_context}"],
+      },
+  )
+  save_prompt_config(root_store, cfg2)
+
+  seen_prompts: list[str] = []
+  vertex = FakeVertexClient()
+  orig_gen = vertex.models.generate_content
+
+  def _spy_gen(model: str, contents, config=None):
+    if isinstance(contents, list) and len(contents) >= 2:
+      seen_prompts.append(str(contents[1]))
+    return orig_gen(model, contents, config)
+
+  vertex.models.generate_content = _spy_gen
+  dummy_img = Image.new("RGB", (800, 800), (240, 240, 240))
+  monkeypatch.setattr(
+      "photosynthesis.vertex_runner.download_pil_rgb",
+      lambda url, sess, check_dns=True: dummy_img,
+  )
+
+  execute_action(
+      action="pilot_generate",
+      store=run_store,
+      project="test-proj",
+      payload={"count": 1},
+      vertex_client=vertex,
+      check_dns=False,
+      throttle_sec=0.0,
+  )
+  assert any("CROSS_RUN_FINE_WINE_LIFESTYLE" in p for p in seen_prompts)
+  assert any("CROSS_RUN_FINE_WINE_STUDIO" in p for p in seen_prompts)

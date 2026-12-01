@@ -303,12 +303,14 @@ def parse_csv_bytes(content: bytes) -> list[dict[str, Any]]:
 def validate_and_normalize_rows(
     raw_rows: list[dict[str, Any]],
     gpc_map: dict[str, str] | None = None,
+    prompt_config: dict[str, Any] | None = None,
 ) -> ValidationReport:
   """Validates raw input rows against SCHEMA_SPEC and builds CatalogItems.
 
   Args:
     raw_rows: List of dictionaries keyed by spreadsheet/CSV column headers.
     gpc_map: Optional Google Product Taxonomy ID-to-path lookup map.
+    prompt_config: Optional global prompt/category configuration for routing.
 
   Returns:
     ValidationReport containing matched columns, structured errors/warnings,
@@ -538,7 +540,7 @@ def validate_and_normalize_rows(
 
     gpc_raw = str(row.get(gpc_col, "") or "").strip() if gpc_col else ""
     gpc_resolved, prompt_profile = resolve_and_route_gpc(
-        gpc_raw, "", taxonomy_map
+        gpc_raw, "", taxonomy_map, prompt_config=prompt_config
     )
     if not gpc_raw:
       fallback_gpc_count += 1

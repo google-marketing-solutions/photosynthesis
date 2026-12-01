@@ -29,10 +29,13 @@ from photosynthesis.gcs_store import ThrottledJsonWriter
 from photosynthesis.models import build_cloud_run_console_url
 from photosynthesis.models import build_vertex_batch_console_url
 from photosynthesis.models import CatalogItem
-from photosynthesis.models import MODEL_FLASH_IMAGE
+from photosynthesis.models import MODEL_FLASH_LITE
 from photosynthesis.models import MODEL_LANCZOS
 from photosynthesis.models import utc_now_iso
 from photosynthesis.prober import probe_urls_concurrent
+from photosynthesis.prompts import load_prompt_config
+from photosynthesis.prompts import reroute_catalog_items
+from photosynthesis.taxonomy import FALLBACK_L1_GPC_MAP
 from photosynthesis.vertex_runner import build_and_submit_vertex_batch
 from photosynthesis.vertex_runner import build_generation_task_specs
 from photosynthesis.vertex_runner import build_upscale_task_specs
@@ -379,6 +382,19 @@ def _load_catalog(store: GcsRunStore) -> list[CatalogItem]:
   return [CatalogItem.from_dict(entry) for entry in raw]
 
 
+def _load_cached_taxonomy(store: GcsRunStore) -> dict[str, str]:
+  """Loads cached GPC taxonomy from root or run store, falling back to L1."""
+  root = store.root_store()
+  cached = root.read_json("cache/gpc_taxonomy.json", default=None)
+  if isinstance(cached, dict) and cached:
+    return {str(k): str(v) for k, v in cached.items()}
+  if root is not store:
+    run_cached = store.read_json("cache/gpc_taxonomy.json", default=None)
+    if isinstance(run_cached, dict) and run_cached:
+      return {str(k): str(v) for k, v in run_cached.items()}
+  return dict(FALLBACK_L1_GPC_MAP)
+
+
 def run_probe_job(
     store: GcsRunStore,
     items: list[CatalogItem],
@@ -400,6 +416,11 @@ def run_probe_job(
       progress_cb=reporter.emit,
   )
   store.write_json("cache/url_dimensions_cache.json", dims_map)
+  # Load latest global prompts AFTER probing finishes so any mid-probe prompt
+  # edits or new custom categories are reflected in catalog routing and gaps.
+  prompt_config = load_prompt_config(store)
+  gpc_map = _load_cached_taxonomy(store)
+  reroute_catalog_items(items, gpc_map, prompt_config)
   gaps = compute_catalog_gaps(
       items,
       dims_map,
@@ -407,14 +428,16 @@ def run_probe_job(
       target_h=target_h,
       run_upscale=bool(meta.get("run_upscale", True)),
       run_generate=bool(meta.get("run_generate", True)),
-      upscale_model=str(meta.get("upscale_model", MODEL_FLASH_IMAGE)),
-      generation_model=str(meta.get("generation_model", MODEL_FLASH_IMAGE)),
+      upscale_model=str(meta.get("upscale_model", MODEL_FLASH_LITE)),
+      generation_model=str(meta.get("generation_model", MODEL_FLASH_LITE)),
+      prompt_config=prompt_config,
   )
   store.write_json("state/catalog.json", [it.to_dict() for it in items])
-  meta["gaps"] = gaps
-  meta["probed"] = True
-  meta["updated_at"] = utc_now_iso()
-  store.write_json("state/run_meta.json", meta)
+  latest_meta = store.read_json("state/run_meta.json", default=meta) or meta
+  latest_meta["gaps"] = gaps
+  latest_meta["probed"] = True
+  latest_meta["updated_at"] = utc_now_iso()
+  store.write_json("state/run_meta.json", latest_meta)
   return {"gaps": gaps}
 
 
@@ -432,9 +455,10 @@ def run_pilot_upscale(
   target_h = int(meta.get("target_h", 1500))
   fit_mode = str(params.get("fit_mode") or meta.get("fit_mode", "pad"))
   model_name = str(
-      params.get("model") or meta.get("upscale_model", MODEL_FLASH_IMAGE)
+      params.get("model") or meta.get("upscale_model", MODEL_FLASH_LITE)
   )
   count = max(1, min(10, int(params.get("count", 10))))
+  prompt_config = load_prompt_config(store)
   return run_upscale_pilot(
       items,
       store,
@@ -446,6 +470,7 @@ def run_pilot_upscale(
       pilot_count=count,
       check_dns=check_dns,
       progress_cb=reporter.emit,
+      prompt_config=prompt_config,
   )
 
 
@@ -463,9 +488,11 @@ def run_pilot_generate(
   target_h = int(meta.get("target_h", 1500))
   fit_mode = str(params.get("fit_mode") or meta.get("fit_mode", "pad"))
   model_name = str(
-      params.get("model") or meta.get("generation_model", MODEL_FLASH_IMAGE)
+      params.get("model") or meta.get("generation_model", MODEL_FLASH_LITE)
   )
   count = max(1, min(10, int(params.get("count", 10))))
+  prompt_config = load_prompt_config(store)
+  reroute_catalog_items(items, _load_cached_taxonomy(store), prompt_config)
   return run_generation_pilot(
       items,
       store,
@@ -477,6 +504,7 @@ def run_pilot_generate(
       pilot_count=count,
       check_dns=check_dns,
       progress_cb=reporter.emit,
+      prompt_config=prompt_config,
   )
 
 
@@ -495,14 +523,20 @@ def run_batch_upscale(
   target_h = int(meta.get("target_h", 1500))
   fit_mode = str(params.get("fit_mode") or meta.get("fit_mode", "pad"))
   model_name = str(
-      params.get("model") or meta.get("upscale_model", MODEL_FLASH_IMAGE)
+      params.get("model") or meta.get("upscale_model", MODEL_FLASH_LITE)
   )
   scope = str(params.get("scope") or "all")
   max_items = int(params.get("max_items") or 0)
   retry_failed_only = bool(params.get("retry_failed_only", False))
   force_resubmit = bool(params.get("force_resubmit", False))
+  prompt_config = load_prompt_config(store)
   specs = build_upscale_task_specs(
-      items, target_w, target_h, scope=scope, max_items=max_items
+      items,
+      target_w,
+      target_h,
+      scope=scope,
+      max_items=max_items,
+      prompt_config=prompt_config,
   )
   if model_name == MODEL_LANCZOS:
     return run_lanczos_batch(
@@ -548,13 +582,15 @@ def run_batch_generate(
   target_h = int(meta.get("target_h", 1500))
   fit_mode = str(params.get("fit_mode") or meta.get("fit_mode", "pad"))
   model_name = str(
-      params.get("model") or meta.get("generation_model", MODEL_FLASH_IMAGE)
+      params.get("model") or meta.get("generation_model", MODEL_FLASH_LITE)
   )
   gen_life = bool(params.get("generate_lifestyle", True))
   gen_add = bool(params.get("generate_additional", True))
   max_items = int(params.get("max_items") or 0)
   retry_failed_only = bool(params.get("retry_failed_only", False))
   force_resubmit = bool(params.get("force_resubmit", False))
+  prompt_config = load_prompt_config(store)
+  reroute_catalog_items(items, _load_cached_taxonomy(store), prompt_config)
   specs = build_generation_task_specs(
       items,
       target_w,
@@ -562,6 +598,7 @@ def run_batch_generate(
       generate_lifestyle=gen_life,
       generate_additional=gen_add,
       max_items=max_items,
+      prompt_config=prompt_config,
   )
   return build_and_submit_vertex_batch(
       step_tag="step5_generate",
@@ -704,7 +741,7 @@ def execute_action(
 
     elif action == "pilot_upscale":
       model_name = str(
-          params.get("model") or meta.get("upscale_model", MODEL_FLASH_IMAGE)
+          params.get("model") or meta.get("upscale_model", MODEL_FLASH_LITE)
       )
       result = run_pilot_upscale(
           store,
@@ -722,7 +759,7 @@ def execute_action(
 
     elif action == "pilot_generate":
       model_name = str(
-          params.get("model") or meta.get("generation_model", MODEL_FLASH_IMAGE)
+          params.get("model") or meta.get("generation_model", MODEL_FLASH_LITE)
       )
       result = run_pilot_generate(
           store,
@@ -740,7 +777,7 @@ def execute_action(
 
     elif action == "submit_upscale":
       model_name = str(
-          params.get("model") or meta.get("upscale_model", MODEL_FLASH_IMAGE)
+          params.get("model") or meta.get("upscale_model", MODEL_FLASH_LITE)
       )
       result = run_batch_upscale(
           store,
@@ -773,7 +810,7 @@ def execute_action(
 
     elif action == "submit_generate":
       model_name = str(
-          params.get("model") or meta.get("generation_model", MODEL_FLASH_IMAGE)
+          params.get("model") or meta.get("generation_model", MODEL_FLASH_LITE)
       )
       result = run_batch_generate(
           store,

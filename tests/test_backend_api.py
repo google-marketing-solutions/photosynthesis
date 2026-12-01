@@ -714,3 +714,248 @@ def test_create_run_persists_google_sheet_source_metadata(monkeypatch):
   assert sm["row_count"] == 1
   assert sheet_run["target_w"] == 2000
   assert sheet_run["fit_mode"] == "crop"
+
+
+def test_default_models_and_strict_get_post_methods():
+  """Verifies default models are Flash Lite and routes are strictly GET/POST."""
+  client, _, _ = _build_test_client()
+  cfg = client.get("/api/config").json()
+  assert cfg["default_upscale_model"] == "gemini-3.1-flash-lite-image"
+  assert cfg["default_generation_model"] == "gemini-3.1-flash-lite-image"
+
+  for route in client.app.routes:
+    path = getattr(route, "path", "")
+    if path.startswith("/api/"):
+      methods = set(getattr(route, "methods", set()) or set()) - {
+          "HEAD",
+          "OPTIONS",
+      }
+      assert methods <= {
+          "GET",
+          "POST",
+      }, f"Disallowed HTTP method on {path}: {methods}"
+
+
+def test_editable_run_name_create_rename_and_validation(monkeypatch):
+  """Verifies optional run_name on creation, POST /name rename, and validation."""
+  _mock_probe_dims(monkeypatch)
+  client, _, _ = _build_test_client()
+  sample_bytes = build_sample_csv().encode("utf-8")
+
+  # Create run with initial run_name and verify default Flash Lite models.
+  r1 = client.post(
+      "/api/runs",
+      files={"file": ("feed1.csv", sample_bytes, "text/csv")},
+      data={"run_name": "  Q4 Furniture Launch  ", "auto_probe": "true"},
+  )
+  assert r1.status_code == 201
+  run1 = r1.json()["run"]
+  run1_id = run1["run_id"]
+  assert run1["run_name"] == "Q4 Furniture Launch"
+  assert run1["upscale_model"] == "gemini-3.1-flash-lite-image"
+  assert run1["generation_model"] == "gemini-3.1-flash-lite-image"
+
+  # Create a second run so we can verify preserve_order on rename.
+  r2 = client.post(
+      "/api/runs",
+      files={"file": ("feed2.csv", sample_bytes, "text/csv")},
+      data={"run_name": "Run Two", "auto_probe": "true"},
+  )
+  assert r2.status_code == 201
+  run2_id = r2.json()["run"]["run_id"]
+  assert [r["run_id"] for r in client.get("/api/runs").json()["runs"]] == [
+      run2_id,
+      run1_id,
+  ]
+
+  # Rename run1 via POST /api/runs/{run_id}/name keeping order and run_id.
+  rename_resp = client.post(
+      f"/api/runs/{run1_id}/name",
+      json={"run_name": "Q4 Furniture Final"},
+  )
+  assert rename_resp.status_code == 200
+  assert rename_resp.json()["run"]["run_id"] == run1_id
+  assert rename_resp.json()["run"]["run_name"] == "Q4 Furniture Final"
+
+  runs_list = client.get("/api/runs").json()["runs"]
+  assert [r["run_id"] for r in runs_list] == [run2_id, run1_id]
+  assert runs_list[1]["run_name"] == "Q4 Furniture Final"
+
+  # Clearing run_name to empty string is allowed.
+  clear_resp = client.post(
+      f"/api/runs/{run1_id}/name",
+      json={"run_name": "   "},
+  )
+  assert clear_resp.status_code == 200
+  assert not clear_resp.json()["run"]["run_name"]
+
+  # Reject control characters, Unicode formatting/bidi controls, and >100 chars.
+  for bad_name in ("Bad\nName", "Bad\u202eOverride", "Bad\u2028Sep", "x" * 101):
+    assert (
+        client.post(
+            f"/api/runs/{run1_id}/name",
+            json={"run_name": bad_name},
+        ).status_code
+        == 400
+    )
+
+
+def test_global_prompts_crud_rerouting_and_reset(monkeypatch):
+  """Verifies GET/POST /api/prompts, active run re-routing, and /prompts/reset."""
+  _mock_probe_dims(monkeypatch)
+  client, bucket, _ = _build_test_client()
+
+  csv_data = (
+      "id,title,google_product_category,image_link\nSKU-1,Oak Coffee"
+      " Table,Furniture > Tables > Coffee"
+      " Tables,https://cdn.example.com/1.jpg\nSKU-2,Espresso"
+      " Machine,222,https://cdn.example.com/2.jpg\nSKU-3,Vitamin C Serum,Health"
+      " & Beauty > Personal Care > Cosmetics,https://cdn.example.com/3.jpg\n"
+  ).encode("utf-8")
+
+  create_resp = client.post(
+      "/api/runs",
+      files={"file": ("catalog.csv", csv_data, "text/csv")},
+      data={"auto_probe": "true"},
+  )
+  assert create_resp.status_code == 201
+  run_id = create_resp.json()["run"]["run_id"]
+  initial_profiles = {
+      p["profile"]: p["count"]
+      for p in create_resp.json()["run"]["gaps"]["profile_distribution"]
+  }
+  assert initial_profiles["furniture_home_garden"] == 1
+  assert initial_profiles["electronics_hardware"] == 1
+  assert initial_profiles["packaged_cpg_beauty"] == 1
+
+  # GET /api/prompts returns defaults initially.
+  get_resp = client.get("/api/prompts")
+  assert get_resp.status_code == 200
+  prompts_data = get_resp.json()["prompts"]
+  assert len(prompts_data["categories"]) == 6
+
+  # Add a custom category matching "coffee tables" (plus "espresso" to verify
+  # SKU-2 title is NOT matched since SKU-2 GPC is 222 = Electronics).
+  updated_categories = [
+      {
+          "key": "",
+          "label": "Coffee Tables & Espresso",
+          "keywords": ["coffee tables", "espresso"],
+          "lifestyle": "Place {category_context} in warm sunlit {living_room}.",
+          "additional": ["Clean angle 1 for {category_context}"],
+      },
+      *[
+          {
+              "key": c["key"],
+              "label": c["label"],
+              "keywords": c["keywords"],
+              "lifestyle": c["lifestyle"],
+              "additional": c["additional"],
+          }
+          for c in prompts_data["categories"]
+      ],
+  ]
+  save_resp = client.post(
+      "/api/prompts",
+      json={
+          "upscale_prompt": "Custom global upscale template.",
+          "categories": updated_categories,
+          "active_run_id": run_id,
+      },
+  )
+  assert save_resp.status_code == 200
+  saved_body = save_resp.json()
+  assert (
+      saved_body["prompts"]["upscale_prompt"]
+      == "Custom global upscale template."
+  )
+  custom_cat = saved_body["prompts"]["categories"][0]
+  assert custom_cat["key"] == "coffee_tables_espresso"
+  assert not custom_cat["is_builtin"]
+
+  # Active run re-routed: SKU-1 moved to custom, SKU-2 stayed in electronics.
+  refreshed_profiles = {
+      p["profile"]: p["count"]
+      for p in saved_body["run"]["gaps"]["profile_distribution"]
+  }
+  assert refreshed_profiles.get("coffee_tables_espresso") == 1
+  assert refreshed_profiles.get("electronics_hardware") == 1
+  assert refreshed_profiles.get("packaged_cpg_beauty") == 1
+  assert "furniture_home_garden" not in refreshed_profiles
+
+  # Global persistence: a new run immediately uses the saved custom category.
+  run2_resp = client.post(
+      "/api/runs",
+      files={"file": ("catalog2.csv", csv_data, "text/csv")},
+      data={"auto_probe": "true"},
+  )
+  assert run2_resp.status_code == 201
+  run2_profiles = {
+      p["profile"]: p["count"]
+      for p in run2_resp.json()["run"]["gaps"]["profile_distribution"]
+  }
+  assert run2_profiles.get("coffee_tables_espresso") == 1
+
+  # Reset upscale via POST /api/prompts/reset.
+  reset_resp = client.post(
+      "/api/prompts/reset",
+      json={"target": "upscale", "active_run_id": run_id},
+  )
+  assert reset_resp.status_code == 200
+  assert (
+      reset_resp.json()["prompts"]["upscale_prompt"]
+      == reset_resp.json()["defaults"]["upscale_prompt"]
+  )
+  assert any(
+      c["key"] == "coffee_tables_espresso"
+      for c in reset_resp.json()["prompts"]["categories"]
+  )
+
+  # Deleting built-in category is rejected with HTTP 400.
+  bad_save = client.post(
+      "/api/prompts",
+      json={
+          "upscale_prompt": "Valid",
+          "categories": [updated_categories[0]],
+      },
+  )
+  assert bad_save.status_code == 400
+
+  # Over 100 keywords is rejected at request validation level (HTTP 422).
+  too_many_kw = dict(updated_categories[0])
+  too_many_kw["keywords"] = [f"kw_{i}" for i in range(101)]
+  assert (
+      client.post(
+          "/api/prompts",
+          json={
+              "upscale_prompt": "Valid",
+              "categories": [too_many_kw, *updated_categories[1:]],
+          },
+      ).status_code
+      == 422
+  )
+
+  # While active_run_id is probing, returns run_refresh_skipped="probing".
+  run_store = GcsRunStore(bucket=bucket, prefix=f"photosynthesis/runs/{run_id}")
+  now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat()
+  run_store.write_json(
+      "state/worker_status.json",
+      {
+          "step": "probe",
+          "status": "running",
+          "phase": "probing",
+          "started_at": now_iso,
+          "updated_at": now_iso,
+      },
+  )
+  probing_save = client.post(
+      "/api/prompts",
+      json={
+          "upscale_prompt": "Saved while probing.",
+          "categories": updated_categories,
+          "active_run_id": run_id,
+      },
+  )
+  assert probing_save.status_code == 200
+  assert probing_save.json()["run"] is None
+  assert probing_save.json()["run_refresh_skipped"] == "probing"

@@ -34,6 +34,7 @@ from backend.security import SlidingWindowRateLimiter
 from backend.security import validate_artifact_download_path
 from backend.security import validate_csv_upload
 from backend.security import validate_run_id
+from backend.security import validate_run_name
 from backend.sheets_client import read_google_sheet
 from backend.sheets_client import SHEET_ID_RE
 from backend.sheets_client import SheetsAccessError
@@ -53,7 +54,7 @@ from photosynthesis.exporter import collect_status_and_export
 from photosynthesis.exporter import summarize_persisted_batch_state
 from photosynthesis.gcs_store import GcsRunStore
 from photosynthesis.models import CatalogItem
-from photosynthesis.models import MODEL_FLASH_IMAGE
+from photosynthesis.models import MODEL_FLASH_LITE
 from photosynthesis.models import MODEL_LANCZOS
 from photosynthesis.models import parse_iso_utc
 from photosynthesis.models import parse_target_size
@@ -61,7 +62,11 @@ from photosynthesis.models import sanitize_csv_cell
 from photosynthesis.models import VALID_FIT_MODES
 from photosynthesis.models import VALID_GENERATION_MODELS
 from photosynthesis.models import VALID_UPSCALE_MODELS
-from photosynthesis.prompts import CATEGORY_PROMPT_PROFILES
+from photosynthesis.prompts import get_default_prompt_config
+from photosynthesis.prompts import load_prompt_config
+from photosynthesis.prompts import reroute_catalog_items
+from photosynthesis.prompts import reset_prompt_config
+from photosynthesis.prompts import save_prompt_config
 from photosynthesis.schema import build_sample_csv
 from photosynthesis.schema import parse_csv_bytes
 from photosynthesis.schema import SCHEMA_SPEC
@@ -234,12 +239,47 @@ class RunConfigUpdateRequest(BaseModel):
     fit_mode: Aspect-ratio handling strategy (`"pad"` or `"crop"`).
     upscale_model: Model identifier used for Step 2/3 image upscaling.
     generation_model: Model identifier used for Step 2/3 lifestyle generation.
+    run_name: Optional updated display name for the run.
   """
 
   target_size: str = Field(..., min_length=3, max_length=32)
   fit_mode: str = Field(..., pattern="^(pad|crop)$")
   upscale_model: str = Field(..., min_length=1, max_length=128)
   generation_model: str = Field(..., min_length=1, max_length=128)
+  run_name: str | None = None
+
+
+class RunNameUpdateRequest(BaseModel):
+  """Request body for renaming an existing run's mutable display name."""
+
+  run_name: str = Field(default="", max_length=200)
+
+
+class PromptCategoryInput(BaseModel):
+  """Single prompt category profile submitted to POST /api/prompts."""
+
+  key: str = Field(default="", max_length=64)
+  label: str = Field(..., min_length=1, max_length=80)
+  keywords: list[str] = Field(default_factory=list, max_length=100)
+  lifestyle: str = Field(..., min_length=1, max_length=4000)
+  additional: list[str] = Field(..., min_length=1, max_length=3)
+
+
+class PromptConfigUpdateRequest(BaseModel):
+  """Request body for saving global prompt templates and category routing."""
+
+  upscale_prompt: str = Field(..., min_length=1, max_length=4000)
+  categories: list[PromptCategoryInput] = Field(
+      ..., min_length=1, max_length=30
+  )
+  active_run_id: str | None = Field(default=None, max_length=64)
+
+
+class PromptConfigResetRequest(BaseModel):
+  """Request body for resetting built-in prompt templates to defaults."""
+
+  target: str = Field(default="all", min_length=1, max_length=64)
+  active_run_id: str | None = Field(default=None, max_length=64)
 
 
 @dataclass(frozen=True)
@@ -290,6 +330,10 @@ class AppContext:
     self.rate_limiter = rate_limiter or SlidingWindowRateLimiter(
         max_requests=180, window_seconds=60
     )
+
+  def has_store_configured(self) -> bool:
+    """Returns True when a GCS bucket or test store factory is configured."""
+    return self._store_factory is not None or bool(self.config.staging_bucket)
 
   def get_store(self, run_id: str = "") -> GcsRunStore:
     """Returns a GcsRunStore for the root bucket or a specific run_id."""
@@ -397,6 +441,7 @@ def _build_run_index_entry(run_meta: dict[str, Any]) -> dict[str, Any]:
     raw_valid_rows = (run_meta.get("gaps") or {}).get("total_skus") or 0
   return {
       "run_id": run_meta["run_id"],
+      "run_name": str(run_meta.get("run_name") or ""),
       "created_at": (
           run_meta.get("created_at") or run_meta.get("updated_at", "")
       ),
@@ -410,7 +455,11 @@ def _build_run_index_entry(run_meta: dict[str, Any]) -> dict[str, Any]:
   }
 
 
-def _recompute_probed_gaps(store: GcsRunStore, meta: dict[str, Any]) -> None:
+def _recompute_probed_gaps(
+    store: GcsRunStore,
+    meta: dict[str, Any],
+    prompt_config: dict[str, Any] | None = None,
+) -> None:
   """Recomputes gap counts and cost estimates using cached source dimensions."""
   if not meta.get("probed"):
     return
@@ -425,6 +474,9 @@ def _recompute_probed_gaps(store: GcsRunStore, meta: dict[str, Any]) -> None:
   for item in items:
     if item.image_link and item.image_link not in dims_map and item.src_dims:
       dims_map[item.image_link] = list(item.src_dims)
+  active_prompts = (
+      prompt_config if prompt_config is not None else load_prompt_config(store)
+  )
   meta["gaps"] = compute_catalog_gaps(
       items,
       dims_map,
@@ -434,6 +486,7 @@ def _recompute_probed_gaps(store: GcsRunStore, meta: dict[str, Any]) -> None:
       run_generate=bool(meta.get("run_generate", True)),
       upscale_model=str(meta["upscale_model"]),
       generation_model=str(meta["generation_model"]),
+      prompt_config=active_prompts,
   )
   store.write_json("state/catalog.json", [it.to_dict() for it in items])
 
@@ -487,20 +540,106 @@ def create_app(
         "valid_generation_models": list(VALID_GENERATION_MODELS),
         "valid_fit_modes": list(VALID_FIT_MODES),
         "default_fit_mode": "pad",
-        "default_upscale_model": MODEL_FLASH_IMAGE,
-        "default_generation_model": MODEL_FLASH_IMAGE,
+        "default_upscale_model": MODEL_FLASH_LITE,
+        "default_generation_model": MODEL_FLASH_LITE,
         "vertex_service_agent_iam": iam_status,
     }
 
+  def _load_active_prompts() -> dict[str, Any]:
+    if app_ctx.has_store_configured():
+      return load_prompt_config(app_ctx.get_store(""))
+    return get_default_prompt_config()
+
+  def _reroute_and_refresh_active_run(
+      active_run_id: str | None,
+      prompt_config: dict[str, Any],
+  ) -> tuple[dict[str, Any] | None, str | None]:
+    if not active_run_id or not active_run_id.strip():
+      return None, None
+    clean_id = validate_run_id(active_run_id)
+    run_store = app_ctx.get_store(clean_id)
+    meta = run_store.read_json("state/run_meta.json")
+    if not meta:
+      return None, None
+    worker_status = _annotate_stale_worker(
+        run_store.read_json("state/worker_status.json")
+    )
+    if (
+        worker_status is not None
+        and worker_status.get("step") == "probe"
+        and worker_status.get("status") in ("queued", "running")
+        and not worker_status.get("is_stale")
+    ):
+      return None, "probing"
+
+    raw_cat = run_store.read_json("state/catalog.json", default=[]) or []
+    if raw_cat:
+      root_store = app_ctx.get_store("")
+      gpc_map = app_ctx.load_taxonomy(root_store)
+      items = [CatalogItem.from_dict(c) for c in raw_cat]
+      reroute_catalog_items(items, gpc_map, prompt_config)
+      run_store.write_json("state/catalog.json", [it.to_dict() for it in items])
+      if meta.get("probed"):
+        _recompute_probed_gaps(run_store, meta, prompt_config=prompt_config)
+        meta["updated_at"] = _utc_now_iso()
+        run_store.write_json("state/run_meta.json", meta)
+    return meta, None
+
   @app.get("/api/schema")
   def get_schema() -> dict[str, Any]:
+    active_prompts = _load_active_prompts()
     return {
         "columns": SCHEMA_SPEC,
         "max_csv_upload_mb": MAX_CSV_UPLOAD_BYTES // (1024 * 1024),
         "prompt_profiles": [
-            {"key": k, "label": str(v["label"])}
-            for k, v in CATEGORY_PROMPT_PROFILES.items()
+            {"key": str(c["key"]), "label": str(c["label"])}
+            for c in active_prompts.get("categories") or []
         ],
+    }
+
+  @app.get("/api/prompts")
+  def get_prompts() -> dict[str, Any]:
+    return {
+        "prompts": _load_active_prompts(),
+        "defaults": get_default_prompt_config(),
+    }
+
+  @app.post("/api/prompts")
+  def update_prompts(body: PromptConfigUpdateRequest) -> dict[str, Any]:
+    root_store = app_ctx.get_store("")
+    raw_payload = {
+        "upscale_prompt": body.upscale_prompt,
+        "categories": [c.model_dump() for c in body.categories],
+    }
+    try:
+      saved = save_prompt_config(root_store, raw_payload)
+    except ValueError as exc:
+      raise HTTPException(status_code=400, detail=str(exc)) from exc
+    refreshed_run, skipped_reason = _reroute_and_refresh_active_run(
+        body.active_run_id, saved
+    )
+    return {
+        "prompts": saved,
+        "defaults": get_default_prompt_config(),
+        "run": refreshed_run,
+        "run_refresh_skipped": skipped_reason,
+    }
+
+  @app.post("/api/prompts/reset")
+  def reset_prompts(body: PromptConfigResetRequest) -> dict[str, Any]:
+    root_store = app_ctx.get_store("")
+    try:
+      saved = reset_prompt_config(root_store, target=body.target)
+    except ValueError as exc:
+      raise HTTPException(status_code=400, detail=str(exc)) from exc
+    refreshed_run, skipped_reason = _reroute_and_refresh_active_run(
+        body.active_run_id, saved
+    )
+    return {
+        "prompts": saved,
+        "defaults": get_default_prompt_config(),
+        "run": refreshed_run,
+        "run_refresh_skipped": skipped_reason,
     }
 
   @app.get("/api/sample-csv")
@@ -615,7 +754,10 @@ def create_app(
     loaded = _load_input_rows(file, sheet_url, sheet_tab)
     root_store = app_ctx.get_store("")
     gpc_map = app_ctx.load_taxonomy(root_store)
-    report = validate_and_normalize_rows(loaded.rows, gpc_map=gpc_map)
+    prompt_config = load_prompt_config(root_store)
+    report = validate_and_normalize_rows(
+        loaded.rows, gpc_map=gpc_map, prompt_config=prompt_config
+    )
     return {
         "source_label": loaded.source_label,
         "source_meta": loaded.source_meta,
@@ -627,14 +769,16 @@ def create_app(
       file: UploadFile | None = File(default=None),
       sheet_url: str = Form(default=""),
       sheet_tab: str = Form(default=""),
+      run_name: str = Form(default=""),
       target_size: str = Form(default="1500x1500"),
       fit_mode: str = Form(default="pad"),
-      upscale_model: str = Form(default=MODEL_FLASH_IMAGE),
-      generation_model: str = Form(default=MODEL_FLASH_IMAGE),
+      upscale_model: str = Form(default=MODEL_FLASH_LITE),
+      generation_model: str = Form(default=MODEL_FLASH_LITE),
       run_upscale: bool = Form(default=True),
       run_generate: bool = Form(default=True),
       auto_probe: bool = Form(default=True),
   ) -> JSONResponse:
+    clean_run_name = validate_run_name(run_name)
     target_w, target_h = _validate_run_config(
         target_size, fit_mode, upscale_model, generation_model
     )
@@ -642,7 +786,10 @@ def create_app(
     loaded = _load_input_rows(file, sheet_url, sheet_tab)
     root_store = app_ctx.get_store("")
     gpc_map = app_ctx.load_taxonomy(root_store)
-    report = validate_and_normalize_rows(loaded.rows, gpc_map=gpc_map)
+    prompt_config = load_prompt_config(root_store)
+    report = validate_and_normalize_rows(
+        loaded.rows, gpc_map=gpc_map, prompt_config=prompt_config
+    )
     val_summary = report.to_summary_dict()
     if not report.valid:
       return JSONResponse(
@@ -689,6 +836,7 @@ def create_app(
     created_at = _utc_now_iso()
     run_meta = {
         "run_id": run_id,
+        "run_name": clean_run_name,
         "created_at": created_at,
         "updated_at": created_at,
         "source_label": loaded.source_label,
@@ -828,9 +976,34 @@ def create_app(
     meta["fit_mode"] = body.fit_mode
     meta["upscale_model"] = body.upscale_model
     meta["generation_model"] = body.generation_model
+    if body.run_name is not None:
+      meta["run_name"] = validate_run_name(body.run_name)
     meta["updated_at"] = _utc_now_iso()
 
-    _recompute_probed_gaps(store, meta)
+    _recompute_probed_gaps(store, meta, prompt_config=_load_active_prompts())
+    store.write_json("state/run_meta.json", meta)
+    _record_run_in_index(
+        app_ctx.get_store(""),
+        _build_run_index_entry(meta),
+        preserve_order=True,
+    )
+    return {"run": meta}
+
+  @app.post("/api/runs/{run_id}/name")
+  def update_run_name(
+      run_id: str,
+      body: RunNameUpdateRequest,
+  ) -> dict[str, Any]:
+    clean_id = validate_run_id(run_id)
+    clean_name = validate_run_name(body.run_name)
+    store = app_ctx.get_store(clean_id)
+    meta = store.read_json("state/run_meta.json")
+    if not meta:
+      raise HTTPException(
+          status_code=404, detail=f"Run '{clean_id}' not found."
+      )
+    meta["run_name"] = clean_name
+    meta["updated_at"] = _utc_now_iso()
     store.write_json("state/run_meta.json", meta)
     _record_run_in_index(
         app_ctx.get_store(""),
@@ -866,10 +1039,10 @@ def create_app(
       )
     models_to_check: list[str] = []
     if meta.get("run_upscale", True):
-      models_to_check.append(str(meta.get("upscale_model", MODEL_FLASH_IMAGE)))
+      models_to_check.append(str(meta.get("upscale_model", MODEL_FLASH_LITE)))
     if meta.get("run_generate", True):
       models_to_check.append(
-          str(meta.get("generation_model", MODEL_FLASH_IMAGE))
+          str(meta.get("generation_model", MODEL_FLASH_LITE))
       )
     needs_vertex = any(m != MODEL_LANCZOS for m in models_to_check)
     vertex_client = app_ctx.get_vertex_client() if needs_vertex else None
@@ -907,9 +1080,9 @@ def create_app(
         )
     action = "pilot_upscale" if body.step == "upscale" else "pilot_generate"
     model_name = body.model or (
-        meta.get("upscale_model", MODEL_FLASH_IMAGE)
+        meta.get("upscale_model", MODEL_FLASH_LITE)
         if body.step == "upscale"
-        else meta.get("generation_model", MODEL_FLASH_IMAGE)
+        else meta.get("generation_model", MODEL_FLASH_LITE)
     )
     vertex_client = (
         None if model_name == MODEL_LANCZOS else app_ctx.get_vertex_client()
@@ -957,9 +1130,9 @@ def create_app(
         )
     action = "submit_upscale" if body.step == "upscale" else "submit_generate"
     model_name = body.model or (
-        meta.get("upscale_model", MODEL_FLASH_IMAGE)
+        meta.get("upscale_model", MODEL_FLASH_LITE)
         if body.step == "upscale"
-        else meta.get("generation_model", MODEL_FLASH_IMAGE)
+        else meta.get("generation_model", MODEL_FLASH_LITE)
     )
     vertex_client = (
         None if model_name == MODEL_LANCZOS else app_ctx.get_vertex_client()

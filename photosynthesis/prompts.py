@@ -24,9 +24,66 @@ catalog QA):
      camera angles.
 """
 
+from collections.abc import Mapping
+import logging
 import re
+from typing import Any
+from typing import Protocol
+from typing import TypedDict
 
 from photosynthesis.models import CatalogItem
+from photosynthesis.taxonomy import BUILTIN_CATEGORY_KEYS
+from photosynthesis.taxonomy import BUILTIN_CATEGORY_KEYWORDS
+from photosynthesis.taxonomy import extract_raw_gpc_ids
+from photosynthesis.taxonomy import resolve_and_route_gpc
+from photosynthesis.taxonomy import route_resolved_gpc
+
+logger = logging.getLogger(__name__)
+
+
+class PromptCategoryProfile(TypedDict):
+  """Schema for a single built-in or custom GPC prompt category."""
+
+  key: str
+  label: str
+  is_builtin: bool
+  is_default_fallback: bool
+  keywords: list[str]
+  lifestyle: str
+  additional: list[str]
+
+
+class PromptConfig(TypedDict):
+  """Schema for the global prompt configuration stored in root GCS."""
+
+  upscale_prompt: str
+  categories: list[PromptCategoryProfile]
+
+
+class PromptStore(Protocol):
+  """Minimal GCS store interface required for global prompt persistence."""
+
+  def read_json(self, rel_path: str, default: Any = None) -> Any:
+    """Reads a JSON object or returns default when absent."""
+
+  def write_json(self, rel_path: str, payload: Any) -> str:
+    """Serializes and writes a JSON object."""
+
+  def root_store(self) -> "PromptStore":
+    """Returns the bucket root store shared across runs."""
+
+
+PROMPT_PROFILES_REL_PATH = "config/prompt_profiles.json"
+MAX_PROMPT_CHARS = 4000
+MAX_CATEGORY_LABEL_CHARS = 80
+MAX_CATEGORIES = 30
+MAX_KEYWORDS_PER_CATEGORY = 100
+MAX_KEYWORD_CHARS = 120
+MAX_ADDITIONAL_PROMPTS = 3
+CATEGORY_KEY_RE = re.compile(r"^[a-z0-9_]{2,64}$")
+RESERVED_CATEGORY_KEYS = frozenset({"upscale", "all"})
+_CONTROL_CHARS_INLINE_RE = re.compile(r"[\x00-\x1f\x7f]")
+_CONTROL_CHARS_MULTILINE_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 
 UPSCALE_PROMPT = (
     "Upscale this product photo to a crisp high-resolution version. This is a"
@@ -373,12 +430,370 @@ CATEGORY_PROMPT_PROFILES: dict[str, dict[str, object]] = {
 }
 
 
-def get_profile_label(profile_key: str) -> str:
-  """Returns the human-readable label for a GPC prompt profile key."""
-  prof = CATEGORY_PROMPT_PROFILES.get(
-      profile_key, CATEGORY_PROMPT_PROFILES["general_retail"]
+def get_default_category_entry(profile_key: str) -> PromptCategoryProfile:
+  """Returns a deep copy of a single built-in default category entry."""
+  if profile_key not in CATEGORY_PROMPT_PROFILES:
+    raise ValueError(f"Unknown built-in category key: '{profile_key}'.")
+  prof = CATEGORY_PROMPT_PROFILES[profile_key]
+  return {
+      "key": profile_key,
+      "label": str(prof["label"]),
+      "is_builtin": True,
+      "is_default_fallback": profile_key == "general_retail",
+      "keywords": list(BUILTIN_CATEGORY_KEYWORDS.get(profile_key, ())),
+      "lifestyle": str(prof["lifestyle"]),
+      "additional": [str(t) for t in list(prof["additional"])],
+  }
+
+
+def get_default_prompt_config() -> PromptConfig:
+  """Returns a fresh copy of the default global prompt configuration."""
+  return {
+      "upscale_prompt": UPSCALE_PROMPT,
+      "categories": [
+          get_default_category_entry(k) for k in BUILTIN_CATEGORY_KEYS
+      ],
+  }
+
+
+def slugify_category_key(label: str, existing_keys: set[str]) -> str:
+  """Auto-generates a unique ^[a-z0-9_]{2,64}$ key from a category label."""
+  slug = re.sub(r"[^a-z0-9]+", "_", (label or "").strip().lower()).strip("_")
+  slug = re.sub(r"_+", "_", slug)
+  if len(slug) < 2:
+    slug = f"cat_{slug}" if slug else "custom_cat"
+  base = slug[:58]
+  candidate = base
+  suffix = 2
+  while (
+      candidate in existing_keys
+      or candidate in BUILTIN_CATEGORY_KEYS
+      or candidate in RESERVED_CATEGORY_KEYS
+  ):
+    candidate = f"{base}_{suffix}"[:64]
+    suffix += 1
+  return candidate
+
+
+def _validate_multiline_prompt(value: Any, field_label: str) -> str:
+  """Validates a non-empty prompt template (1..4000 chars, no bad controls)."""
+  if not isinstance(value, str):
+    raise ValueError(f"{field_label} must be a string.")
+  cleaned = value.strip()
+  if not cleaned:
+    raise ValueError(f"{field_label} cannot be empty.")
+  if len(cleaned) > MAX_PROMPT_CHARS:
+    raise ValueError(
+        f"{field_label} exceeds maximum length of {MAX_PROMPT_CHARS}"
+        " characters."
+    )
+  if _CONTROL_CHARS_MULTILINE_RE.search(cleaned):
+    raise ValueError(f"{field_label} contains disallowed control characters.")
+  return cleaned
+
+
+def _validate_keywords(raw_keywords: Any, label: str) -> list[str]:
+  """Validates and deduplicates category GPC match keywords/IDs."""
+  if raw_keywords is None:
+    return []
+  if not isinstance(raw_keywords, (list, tuple)):
+    raise ValueError(f"Keywords for '{label}' must be a list of strings.")
+  seen_low: set[str] = set()
+  cleaned_list: list[str] = []
+  for item in raw_keywords:
+    if not isinstance(item, str):
+      raise ValueError(f"Keywords for '{label}' must be strings.")
+    kw = item.strip()
+    if not kw:
+      continue
+    if len(kw) > MAX_KEYWORD_CHARS:
+      raise ValueError(
+          f"Keyword '{kw[:30]}...' in '{label}' exceeds {MAX_KEYWORD_CHARS}"
+          " characters."
+      )
+    if _CONTROL_CHARS_INLINE_RE.search(kw):
+      raise ValueError(
+          f"Keyword in '{label}' contains disallowed control characters."
+      )
+    low = kw.lower()
+    if low not in seen_low:
+      seen_low.add(low)
+      cleaned_list.append(kw)
+  if len(cleaned_list) > MAX_KEYWORDS_PER_CATEGORY:
+    raise ValueError(
+        f"Category '{label}' has too many keywords (max"
+        f" {MAX_KEYWORDS_PER_CATEGORY})."
+    )
+  return cleaned_list
+
+
+def validate_and_normalize_prompt_config(
+    raw_config: Any,
+    *,
+    require_all_builtins: bool = True,
+) -> PromptConfig:
+  """Validates and normalizes a global prompt configuration payload."""
+  if not isinstance(raw_config, dict):
+    raise ValueError("Prompt configuration must be a JSON object.")
+
+  upscale_prompt = _validate_multiline_prompt(
+      raw_config.get("upscale_prompt", UPSCALE_PROMPT), "Main upscale prompt"
   )
-  return str(prof["label"])
+
+  raw_categories = raw_config.get("categories")
+  if not isinstance(raw_categories, list) or not raw_categories:
+    raise ValueError("Prompt configuration must include at least one category.")
+  if len(raw_categories) > MAX_CATEGORIES:
+    raise ValueError(
+        f"Too many prompt categories (maximum allowed is {MAX_CATEGORIES})."
+    )
+
+  reserved_keys: set[str] = set(BUILTIN_CATEGORY_KEYS) | set(
+      RESERVED_CATEGORY_KEYS
+  )
+  for raw_cat in raw_categories:
+    if isinstance(raw_cat, dict):
+      explicit_key = str(raw_cat.get("key") or "").strip().lower()
+      if explicit_key:
+        reserved_keys.add(explicit_key)
+
+  seen_keys: set[str] = set()
+  custom_entries: list[PromptCategoryProfile] = []
+  builtin_by_key: dict[str, PromptCategoryProfile] = {}
+
+  for idx, raw_cat in enumerate(raw_categories):
+    if not isinstance(raw_cat, dict):
+      raise ValueError(f"Category at index {idx} must be an object.")
+    raw_label = raw_cat.get("label")
+    if not isinstance(raw_label, str):
+      raise ValueError(f"Category at index {idx} is missing a valid label.")
+    label = raw_label.strip()
+    if not label or len(label) > MAX_CATEGORY_LABEL_CHARS:
+      raise ValueError(
+          f"Category label must be 1-{MAX_CATEGORY_LABEL_CHARS} characters."
+      )
+    if _CONTROL_CHARS_INLINE_RE.search(label):
+      raise ValueError(
+          f"Category label '{label}' contains disallowed control characters."
+      )
+
+    raw_key = str(raw_cat.get("key") or "").strip().lower()
+    if raw_key:
+      if not CATEGORY_KEY_RE.fullmatch(raw_key):
+        raise ValueError(
+            f"Invalid category key '{raw_key}'. Expected 2-64 chars matching"
+            " [a-z0-9_]."
+        )
+      if raw_key in RESERVED_CATEGORY_KEYS:
+        raise ValueError(f"Category key '{raw_key}' is reserved.")
+      key = raw_key
+    else:
+      key = slugify_category_key(label, reserved_keys | seen_keys)
+
+    if key in seen_keys:
+      raise ValueError(f"Duplicate category key '{key}'.")
+    seen_keys.add(key)
+    reserved_keys.add(key)
+
+    is_builtin = key in BUILTIN_CATEGORY_KEYS
+    is_default_fallback = key == "general_retail"
+
+    keywords = (
+        []
+        if is_default_fallback
+        else _validate_keywords(raw_cat.get("keywords"), label)
+    )
+    if not is_builtin and not keywords:
+      raise ValueError(
+          f"Custom category '{label}' requires at least one GPC match keyword"
+          " or numeric GPC ID."
+      )
+
+    lifestyle = _validate_multiline_prompt(
+        raw_cat.get("lifestyle"), f"Lifestyle prompt for '{label}'"
+    )
+
+    raw_additional = raw_cat.get("additional")
+    if not isinstance(raw_additional, list):
+      raise ValueError(
+          f"Additional prompts for '{label}' must be a list of 1-"
+          f"{MAX_ADDITIONAL_PROMPTS} strings."
+      )
+    additional: list[str] = []
+    for add_idx, add_tmpl in enumerate(raw_additional):
+      if not isinstance(add_tmpl, str):
+        raise ValueError(
+            f"Additional prompt {add_idx + 1} for '{label}' must be a string."
+        )
+      trimmed = add_tmpl.strip()
+      if not trimmed:
+        continue
+      additional.append(
+          _validate_multiline_prompt(
+              trimmed, f"Additional prompt {add_idx + 1} for '{label}'"
+          )
+      )
+    if not (1 <= len(additional) <= MAX_ADDITIONAL_PROMPTS):
+      raise ValueError(
+          f"Category '{label}' must define between 1 and"
+          f" {MAX_ADDITIONAL_PROMPTS} non-empty additional image prompts."
+      )
+
+    normalized = {
+        "key": key,
+        "label": label,
+        "is_builtin": is_builtin,
+        "is_default_fallback": is_default_fallback,
+        "keywords": keywords,
+        "lifestyle": lifestyle,
+        "additional": additional,
+    }
+    if is_builtin:
+      builtin_by_key[key] = normalized
+    else:
+      custom_entries.append(normalized)
+
+  missing_builtins = [
+      k for k in BUILTIN_CATEGORY_KEYS if k not in builtin_by_key
+  ]
+  if missing_builtins:
+    if require_all_builtins:
+      raise ValueError(
+          "Built-in categories cannot be deleted (missing:"
+          f" {', '.join(missing_builtins)})."
+      )
+    for k in missing_builtins:
+      builtin_by_key[k] = get_default_category_entry(k)
+
+  ordered_categories = custom_entries + [
+      builtin_by_key[k] for k in BUILTIN_CATEGORY_KEYS
+  ]
+  if len(ordered_categories) > MAX_CATEGORIES:
+    raise ValueError(
+        f"Too many prompt categories (maximum allowed is {MAX_CATEGORIES})."
+    )
+
+  return {
+      "upscale_prompt": upscale_prompt,
+      "categories": ordered_categories,
+  }
+
+
+def _resolve_root_store(store: PromptStore | None) -> PromptStore | None:
+  if store is None:
+    return None
+  if hasattr(store, "root_store"):
+    return store.root_store()
+  return store
+
+
+def load_prompt_config(store: PromptStore | None) -> PromptConfig:
+  """Loads the global prompt config from root GCS, falling back to defaults."""
+  root = _resolve_root_store(store)
+  if root is None:
+    return get_default_prompt_config()
+  try:
+    raw = root.read_json(PROMPT_PROFILES_REL_PATH, default=None)
+  except Exception as exc:
+    logger.warning(
+        "Failed reading %s (%s); using built-in defaults.",
+        PROMPT_PROFILES_REL_PATH,
+        exc,
+    )
+    return get_default_prompt_config()
+  if not raw:
+    return get_default_prompt_config()
+  try:
+    return validate_and_normalize_prompt_config(raw, require_all_builtins=False)
+  except ValueError as exc:
+    logger.warning(
+        "Stored %s is invalid (%s); using built-in defaults.",
+        PROMPT_PROFILES_REL_PATH,
+        exc,
+    )
+    return get_default_prompt_config()
+
+
+def save_prompt_config(
+    store: PromptStore, raw_config: Mapping[str, Any]
+) -> PromptConfig:
+  """Validates and persists the global prompt configuration to root GCS."""
+  normalized = validate_and_normalize_prompt_config(
+      raw_config, require_all_builtins=True
+  )
+  root = _resolve_root_store(store)
+  if root is None:
+    raise ValueError("A GCS store is required to persist prompt configuration.")
+  root.write_json(PROMPT_PROFILES_REL_PATH, normalized)
+  return normalized
+
+
+def reset_prompt_config(
+    store: PromptStore, target: str = "all"
+) -> PromptConfig:
+  """Resets upscale prompt, one built-in category, or all built-ins to default."""
+  clean_target = (target or "all").strip().lower()
+  current = load_prompt_config(store)
+
+  if clean_target == "upscale":
+    current["upscale_prompt"] = UPSCALE_PROMPT
+  elif clean_target == "all":
+    custom_cats = [c for c in current["categories"] if not c.get("is_builtin")]
+    defaults = get_default_prompt_config()
+    current = {
+        "upscale_prompt": defaults["upscale_prompt"],
+        "categories": custom_cats + defaults["categories"],
+    }
+  elif clean_target in BUILTIN_CATEGORY_KEYS:
+    default_entry = get_default_category_entry(clean_target)
+    current["categories"] = [
+        default_entry if c.get("key") == clean_target else c
+        for c in current["categories"]
+    ]
+  else:
+    raise ValueError(
+        f"Invalid reset target '{target}'. Expected 'all', 'upscale', or a"
+        f" built-in category key ({', '.join(BUILTIN_CATEGORY_KEYS)})."
+    )
+
+  return save_prompt_config(store, current)
+
+
+def _lookup_category_entry(
+    profile_key: str, prompt_config: dict[str, Any] | None = None
+) -> dict[str, Any]:
+  """Looks up a category entry by key from prompt_config or built-in defaults."""
+  if isinstance(prompt_config, dict):
+    fallback: dict[str, Any] | None = None
+    for cat in prompt_config.get("categories") or []:
+      if not isinstance(cat, dict):
+        continue
+      if cat.get("key") == profile_key:
+        return cat
+      if cat.get("key") == "general_retail":
+        fallback = cat
+    if fallback is not None:
+      return fallback
+  if profile_key in CATEGORY_PROMPT_PROFILES:
+    return get_default_category_entry(profile_key)
+  return get_default_category_entry("general_retail")
+
+
+def get_upscale_prompt(prompt_config: dict[str, Any] | None = None) -> str:
+  """Returns the active main image upscale prompt template."""
+  if isinstance(prompt_config, dict):
+    val = str(prompt_config.get("upscale_prompt") or "").strip()
+    if val:
+      return val
+  return UPSCALE_PROMPT
+
+
+def get_profile_label(
+    profile_key: str, prompt_config: dict[str, Any] | None = None
+) -> str:
+  """Returns the human-readable label for a GPC prompt profile key."""
+  entry = _lookup_category_entry(profile_key, prompt_config)
+  return str(entry.get("label") or profile_key)
 
 
 def _sanitize_category_context(raw_context: str) -> str:
@@ -389,23 +804,54 @@ def _sanitize_category_context(raw_context: str) -> str:
   return f'"{(cleaned or "general merchandise")[:120]}"'
 
 
-def build_lifestyle_prompt(item: CatalogItem) -> str:
+def _render_prompt_template(template: str, gpc_resolved: str) -> str:
+  """Safely substitutes {category_context} without str.format brace errors."""
+  return template.replace(
+      "{category_context}", _sanitize_category_context(gpc_resolved)
+  )
+
+
+def build_lifestyle_prompt(
+    item: CatalogItem, prompt_config: dict[str, Any] | None = None
+) -> str:
   """Builds the category-routed lifestyle generation prompt for a SKU."""
-  prof = CATEGORY_PROMPT_PROFILES.get(
-      item.prompt_profile, CATEGORY_PROMPT_PROFILES["general_retail"]
-  )
+  prof = _lookup_category_entry(item.prompt_profile, prompt_config)
   template = str(prof["lifestyle"])
-  return template.format(
-      category_context=_sanitize_category_context(item.gpc_resolved),
-  )
+  return _render_prompt_template(template, item.gpc_resolved)
 
 
-def build_additional_prompt(item: CatalogItem, slot_idx: int) -> str:
+def build_additional_prompt(
+    item: CatalogItem,
+    slot_idx: int,
+    prompt_config: dict[str, Any] | None = None,
+) -> str:
   """Builds the slot-specific studio additional generation prompt for a SKU."""
-  prof = CATEGORY_PROMPT_PROFILES.get(
-      item.prompt_profile, CATEGORY_PROMPT_PROFILES["general_retail"]
-  )
+  prof = _lookup_category_entry(item.prompt_profile, prompt_config)
   templates = list(prof["additional"])
-  return str(templates[slot_idx % len(templates)]).format(
-      category_context=_sanitize_category_context(item.gpc_resolved),
-  )
+  template = str(templates[slot_idx % len(templates)])
+  return _render_prompt_template(template, item.gpc_resolved)
+
+
+def reroute_catalog_items(
+    items: list[CatalogItem],
+    gpc_map: dict[str, str],
+    prompt_config: dict[str, Any] | None = None,
+) -> None:
+  """Re-routes CatalogItems against active prompts without degrading gpc_resolved."""
+  for item in items:
+    existing_resolved = (item.gpc_resolved or "").strip()
+    if existing_resolved and existing_resolved.lower() != "general merchandise":
+      raw_ids = extract_raw_gpc_ids(item.gpc_raw)
+      _, item.prompt_profile = route_resolved_gpc(
+          existing_resolved,
+          raw_ids,
+          gpc_map,
+          prompt_config=prompt_config,
+      )
+    else:
+      item.gpc_resolved, item.prompt_profile = resolve_and_route_gpc(
+          item.gpc_raw,
+          "",
+          gpc_map,
+          prompt_config=prompt_config,
+      )

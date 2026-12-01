@@ -97,3 +97,33 @@ def test_frontend_package_lock_matches_package_json_with_public_registry():
   ts_entry = lock['packages']['node_modules/typescript']
   assert ts_entry['resolved'].startswith('https://registry.npmjs.org/')
   assert ts_entry['integrity'].startswith('sha512-')
+
+
+def test_deploy_script_gcs_lifecycle_preserves_config_prefix():
+  """Ensures GCS TTL lifecycle only deletes run/cache/build prefixes, not config/."""
+  deploy_script = DEPLOY_SCRIPT_PATH.read_text(encoding='utf-8')
+  match = re.search(
+      r'cat > "\$\{TMP_LIFECYCLE\}" <<EOF\n(.*?)\nEOF',
+      deploy_script,
+      re.DOTALL,
+  )
+  assert match is not None, 'Lifecycle JSON block not found in deploy.sh'
+  rendered_json = match.group(1).replace('${TTL_DAYS}', '14')
+  lifecycle = json.loads(rendered_json)
+  rules = lifecycle.get('rule') or []
+  assert len(rules) == 1
+  condition = rules[0]['condition']
+  assert condition['age'] == 14
+  prefixes = condition.get('matchesPrefix') or []
+  assert prefixes == [
+      'photosynthesis/runs/',
+      'photosynthesis/runs_index.json',
+      'photosynthesis/cache/',
+      'cloudbuild-source/',
+      'cloudbuild-logs/',
+  ]
+  config_object = 'photosynthesis/config/prompt_profiles.json'
+  assert not any(config_object.startswith(prefix) for prefix in prefixes)
+  assert any(
+      'photosynthesis/runs_index.json'.startswith(prefix) for prefix in prefixes
+  )

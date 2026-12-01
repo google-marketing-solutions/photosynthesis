@@ -37,7 +37,7 @@ from photosynthesis.models import compute_net_additional_angles
 from photosynthesis.models import compute_usage_cost
 from photosynthesis.models import estimate_cost_per_image
 from photosynthesis.models import MAX_REQUESTS_PER_BATCH_SHARD
-from photosynthesis.models import MODEL_FLASH_IMAGE
+from photosynthesis.models import MODEL_FLASH_LITE
 from photosynthesis.models import MODEL_LANCZOS
 from photosynthesis.models import pick_vertex_image_size
 from photosynthesis.models import safe_filename_id
@@ -49,7 +49,9 @@ from photosynthesis.prober import fit_to_target
 from photosynthesis.prober import make_http_session
 from photosynthesis.prompts import build_additional_prompt
 from photosynthesis.prompts import build_lifestyle_prompt
+from photosynthesis.prompts import CATEGORY_PROMPT_PROFILES
 from photosynthesis.prompts import get_profile_label
+from photosynthesis.prompts import get_upscale_prompt
 from photosynthesis.prompts import UPSCALE_PROMPT
 from PIL import Image
 
@@ -129,9 +131,10 @@ def compute_catalog_gaps(
     target_h: int,
     run_upscale: bool = True,
     run_generate: bool = True,
-    upscale_model: str = MODEL_FLASH_IMAGE,
-    generation_model: str = MODEL_FLASH_IMAGE,
+    upscale_model: str = MODEL_FLASH_LITE,
+    generation_model: str = MODEL_FLASH_LITE,
     pilot_count: int = 10,
+    prompt_config: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
   """Annotates catalog items with probed dimensions and computes gap/cost KPIs."""
   upscale_candidates = 0
@@ -185,7 +188,9 @@ def compute_catalog_gaps(
     if not item.lifestyle_image_link and not item.exclude_lifestyle:
       item.needs_lifestyle = True
       lifestyle_candidates += 1
-      gen_pairs.add((item.image_link, build_lifestyle_prompt(item)))
+      gen_pairs.add(
+          (item.image_link, build_lifestyle_prompt(item, prompt_config))
+      )
 
     net_angles = compute_net_additional_angles(
         item, generating_lifestyle=run_generate
@@ -195,9 +200,10 @@ def compute_catalog_gaps(
       additional_candidates += 1
       total_net_add_angles += net_angles
       for slot_idx in range(net_angles):
-        gen_pairs.add(
-            (item.image_link, build_additional_prompt(item, slot_idx))
-        )
+        gen_pairs.add((
+            item.image_link,
+            build_additional_prompt(item, slot_idx, prompt_config),
+        ))
 
   unique_upscale_tasks = len(upscale_urls) if run_upscale else 0
   unique_generate_tasks = len(gen_pairs) if run_generate else 0
@@ -259,7 +265,7 @@ def compute_catalog_gaps(
       "profile_distribution": [
           {
               "profile": key,
-              "label": get_profile_label(key),
+              "label": get_profile_label(key, prompt_config),
               "count": count,
           }
           for key, count in profile_counts.most_common()
@@ -404,6 +410,7 @@ def run_upscale_pilot(
     timer_factory: (
         Callable[[float, Callable[[], None]], CancellableTimer] | None
     ) = None,
+    prompt_config: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
   """Runs Step 2A Main Image Upscaling Pilot and caches reusable outputs.
 
@@ -430,6 +437,8 @@ def run_upscale_pilot(
       defaults to `time.sleep`.
     timer_factory: Optional factory returning a `CancellableTimer` for
       trailing-edge flushes; passing None defaults to daemon `threading.Timer`.
+    prompt_config: Optional global prompt configuration overriding built-in
+      defaults.
 
   Returns:
     Final pilot upscale summary dictionary persisted to GCS.
@@ -546,6 +555,10 @@ def run_upscale_pilot(
           })
         continue
 
+      upscale_prompt = get_upscale_prompt(prompt_config)
+      prompt_hash = (
+          short_sha(upscale_prompt, 16) if model_name != MODEL_LANCZOS else ""
+      )
       try:
         t0 = time.perf_counter()
         if model_name == MODEL_LANCZOS:
@@ -557,7 +570,7 @@ def run_upscale_pilot(
               vertex_client,
               model_name,
               src_im,
-              UPSCALE_PROMPT,
+              upscale_prompt,
               target_w,
               target_h,
               pacer=pacer,
@@ -587,6 +600,7 @@ def run_upscale_pilot(
             "target_w": target_w,
             "target_h": target_h,
             "fit_mode": fit_mode,
+            "prompt_hash": prompt_hash,
             "in_tokens": in_tok,
             "out_tokens": out_tok,
             "cost_usd": round(usd, 6),
@@ -673,6 +687,7 @@ def run_generation_pilot(
     timer_factory: (
         Callable[[float, Callable[[], None]], CancellableTimer] | None
     ) = None,
+    prompt_config: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
   """Runs real-time Step 3A Additional & Lifestyle Generation Pilot.
 
@@ -699,6 +714,8 @@ def run_generation_pilot(
       defaults to `time.sleep`.
     timer_factory: Optional factory returning a `CancellableTimer` for
       trailing-edge flushes; passing None defaults to daemon `threading.Timer`.
+    prompt_config: Optional global prompt configuration overriding built-in
+      defaults.
 
   Returns:
     Final pilot generation summary dictionary persisted to GCS.
@@ -738,7 +755,7 @@ def run_generation_pilot(
               asset_kind="lifestyle",
               task_key=f"{item.id}::lifestyle",
               step_name="step5_lifestyle",
-              prompt=build_lifestyle_prompt(item),
+              prompt=build_lifestyle_prompt(item, prompt_config),
               final_rel=f"lifestyle/{sid}_lifestyle_{target_w}x{target_h}.jpg",
               slot_idx=1,
               asset_label="Lifestyle scene",
@@ -750,7 +767,7 @@ def run_generation_pilot(
               asset_kind="additional_1",
               task_key=f"{item.id}::additional_1",
               step_name="step5_additional",
-              prompt=build_additional_prompt(item, 0),
+              prompt=build_additional_prompt(item, 0, prompt_config),
               final_rel=(
                   f"additional/{sid}_additional_1_{target_w}x{target_h}.jpg"
               ),
@@ -848,7 +865,9 @@ def run_generation_pilot(
           "title": item.title,
           "model": model_name,
           "prompt_profile": item.prompt_profile,
-          "profile_label": get_profile_label(item.prompt_profile),
+          "profile_label": get_profile_label(
+              item.prompt_profile, prompt_config
+          ),
           "gpc_resolved": item.gpc_resolved,
           "src_dims": [src_im.width, src_im.height],
           "src_artifact_path": f"pilot_qa/{src_rel}",
@@ -920,6 +939,7 @@ def run_generation_pilot(
               "target_w": target_w,
               "target_h": target_h,
               "fit_mode": fit_mode,
+              "prompt_hash": short_sha(planned_asset.prompt, 16),
               "in_tokens": in_tok,
               "out_tokens": out_tok,
               "cost_usd": round(usd, 6),
@@ -990,6 +1010,7 @@ def build_upscale_task_specs(
     target_h: int,
     scope: str = "all",
     max_items: int = 0,
+    prompt_config: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
   """Constructs Main Image Upscaling task specifications."""
   if scope == "at_risk_500":
@@ -999,6 +1020,9 @@ def build_upscale_task_specs(
   if max_items > 0:
     pool = pool[:max_items]
 
+  upscale_prompt = get_upscale_prompt(prompt_config)
+  prompt_hash = short_sha(upscale_prompt, 16)
+  default_prompt_hash = short_sha(UPSCALE_PROMPT, 16)
   specs: list[dict[str, Any]] = []
   for item in pool:
     sid = safe_filename_id(item.id)
@@ -1009,7 +1033,9 @@ def build_upscale_task_specs(
         "image_link": item.image_link,
         "step": "step4_main_upscale",
         "slot_index": 1,
-        "prompt": UPSCALE_PROMPT,
+        "prompt": upscale_prompt,
+        "prompt_hash": prompt_hash,
+        "default_prompt_hash": default_prompt_hash,
         "rel_subpath": f"main_upscaled/{sid}_{target_w}x{target_h}.jpg",
     })
   return specs
@@ -1022,6 +1048,7 @@ def build_generation_task_specs(
     generate_lifestyle: bool = True,
     generate_additional: bool = True,
     max_items: int = 0,
+    prompt_config: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
   """Constructs Additional (3+) and Lifestyle generation task specifications."""
   eligible = [it for it in items if it.src_dims is not None]
@@ -1031,7 +1058,14 @@ def build_generation_task_specs(
   specs: list[dict[str, Any]] = []
   for item in eligible:
     sid = safe_filename_id(item.id)
+    is_builtin_profile = item.prompt_profile in CATEGORY_PROMPT_PROFILES
     if generate_lifestyle and item.needs_lifestyle:
+      prompt = build_lifestyle_prompt(item, prompt_config)
+      default_hash = (
+          short_sha(build_lifestyle_prompt(item, None), 16)
+          if is_builtin_profile
+          else ""
+      )
       specs.append({
           "task_key": f"{item.id}::lifestyle",
           "id": item.id,
@@ -1039,7 +1073,9 @@ def build_generation_task_specs(
           "image_link": item.image_link,
           "step": "step5_lifestyle",
           "slot_index": 1,
-          "prompt": build_lifestyle_prompt(item),
+          "prompt": prompt,
+          "prompt_hash": short_sha(prompt, 16),
+          "default_prompt_hash": default_hash,
           "rel_subpath": f"lifestyle/{sid}_lifestyle_{target_w}x{target_h}.jpg",
       })
     if generate_additional:
@@ -1047,6 +1083,12 @@ def build_generation_task_specs(
           item, generating_lifestyle=generate_lifestyle
       )
       for slot_idx in range(net_angles):
+        prompt = build_additional_prompt(item, slot_idx, prompt_config)
+        default_hash = (
+            short_sha(build_additional_prompt(item, slot_idx, None), 16)
+            if is_builtin_profile
+            else ""
+        )
         specs.append({
             "task_key": f"{item.id}::additional_{slot_idx + 1}",
             "id": item.id,
@@ -1054,7 +1096,9 @@ def build_generation_task_specs(
             "image_link": item.image_link,
             "step": "step5_additional",
             "slot_index": slot_idx + 1,
-            "prompt": build_additional_prompt(item, slot_idx),
+            "prompt": prompt,
+            "prompt_hash": short_sha(prompt, 16),
+            "default_prompt_hash": default_hash,
             "rel_subpath": (
                 f"additional/{sid}_additional_{slot_idx + 1}_"
                 f"{target_w}x{target_h}.jpg"
@@ -1286,11 +1330,28 @@ def build_and_submit_vertex_batch(
         "state": existing_state,
     }
 
+  expected_prompt_hashes = {
+      str(t["task_key"]): str(
+          t.get("prompt_hash") or short_sha(str(t.get("prompt") or ""), 16)
+      )
+      for t in task_specs
+  }
+  default_prompt_hashes = {
+      str(t["task_key"]): str(t["default_prompt_hash"])
+      for t in task_specs
+      if "default_prompt_hash" in t
+  }
   reusable_keys = (
       set()
       if (force_resubmit and not retry_failed_only)
       else store.load_reusable_completed_task_keys(
-          step_tag, model_name, target_w, target_h, fit_mode
+          step_tag,
+          model_name,
+          target_w,
+          target_h,
+          fit_mode,
+          expected_prompt_hashes=expected_prompt_hashes,
+          default_prompt_hashes=default_prompt_hashes or None,
       )
   )
   remaining_specs = [
@@ -1333,6 +1394,7 @@ def build_and_submit_vertex_batch(
         "title": spec["title"],
         "step": spec["step"],
         "slot_index": spec.get("slot_index", 1),
+        "prompt_hash": str(spec.get("prompt_hash") or short_sha(prompt, 16)),
         "rel_subpath": spec["rel_subpath"],
     })
 

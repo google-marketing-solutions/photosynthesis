@@ -144,7 +144,16 @@ cat > "${TMP_LIFECYCLE}" <<EOF
   "rule": [
     {
       "action": {"type": "Delete"},
-      "condition": {"age": ${TTL_DAYS}}
+      "condition": {
+        "age": ${TTL_DAYS},
+        "matchesPrefix": [
+          "photosynthesis/runs/",
+          "photosynthesis/runs_index.json",
+          "photosynthesis/cache/",
+          "cloudbuild-source/",
+          "cloudbuild-logs/"
+        ]
+      }
     }
   ]
 }

@@ -102,12 +102,16 @@ class GcsRunStore:
       prefix: str,
       gcs_client: Any = None,
       credentials: Any = None,
+      base_prefix: str | None = None,
   ):
     self.bucket = bucket
     self.bucket_name: str = bucket.name
     self.prefix: str = prefix.strip("/")
     self.gcs_client = gcs_client
     self.credentials = credentials
+    self._base_prefix: str | None = (
+        base_prefix.strip("/") if base_prefix is not None else None
+    )
 
   @classmethod
   def from_bucket_spec(
@@ -137,7 +141,39 @@ class GcsRunStore:
         prefix=full_prefix,
         gcs_client=client,
         credentials=credentials,
+        base_prefix=base_prefix,
     )
+
+  def root_store(self) -> "GcsRunStore":
+    """Returns a GcsRunStore pointing to the bucket root prefix above runs/."""
+    if self._base_prefix is not None:
+      if self.prefix == self._base_prefix:
+        return self
+      return GcsRunStore(
+          bucket=self.bucket,
+          prefix=self._base_prefix,
+          gcs_client=self.gcs_client,
+          credentials=self.credentials,
+          base_prefix=self._base_prefix,
+      )
+    if "/runs/" in self.prefix:
+      base_prefix = self.prefix.rpartition("/runs/")[0]
+      return GcsRunStore(
+          bucket=self.bucket,
+          prefix=base_prefix,
+          gcs_client=self.gcs_client,
+          credentials=self.credentials,
+          base_prefix=base_prefix,
+      )
+    if self.prefix.startswith("runs/"):
+      return GcsRunStore(
+          bucket=self.bucket,
+          prefix="",
+          gcs_client=self.gcs_client,
+          credentials=self.credentials,
+          base_prefix="",
+      )
+    return self
 
   def blob_path(self, rel_path: str) -> str:
     """Returns the full object key inside the bucket for a relative path."""
@@ -262,12 +298,14 @@ class GcsRunStore:
       target_w: int,
       target_h: int,
       fit_mode: str,
+      expected_prompt_hashes: dict[str, str] | None = None,
+      default_prompt_hashes: dict[str, str] | None = None,
   ) -> set[str]:
-    """Returns task_keys already saved as ok with matching model/size/fit."""
+    """Returns task_keys already saved as ok with matching model/size/fit/prompt."""
     rel_path = f"results/{validate_rel_path(step_tag)}_results.jsonl"
     reusable: set[str] = set()
     for rec in self.read_jsonl(rel_path):
-      if (
+      if not (
           rec.get("status") == "ok"
           and rec.get("model") == model_name
           and int(rec.get("target_w") or 0) == int(target_w)
@@ -275,7 +313,19 @@ class GcsRunStore:
           and rec.get("fit_mode") == fit_mode
           and str(rec.get("gcs_path") or "").startswith("gs://")
       ):
-        reusable.add(str(rec["task_key"]))
+        continue
+      tkey = str(rec["task_key"])
+      if expected_prompt_hashes is not None and tkey in expected_prompt_hashes:
+        expected_hash = expected_prompt_hashes[tkey]
+        rec_hash = str(rec.get("prompt_hash") or "")
+        if rec_hash:
+          if rec_hash != expected_hash:
+            continue
+        elif default_prompt_hashes is None or (
+            expected_hash != default_prompt_hashes.get(tkey, "")
+        ):
+          continue
+      reusable.add(tkey)
     return reusable
 
   def count_uncached_sources(self, urls: list[str]) -> tuple[int, int]:

@@ -22,7 +22,10 @@ from photosynthesis.gcs_store import parse_gcs_uri
 from photosynthesis.gcs_store import validate_rel_path
 from photosynthesis.models import CatalogItem
 from photosynthesis.models import MODEL_FLASH_IMAGE
+from photosynthesis.models import MODEL_FLASH_LITE
 from photosynthesis.models import MODEL_LANCZOS
+from photosynthesis.models import short_sha
+from photosynthesis.prompts import get_default_prompt_config
 from photosynthesis.vertex_runner import build_and_submit_vertex_batch
 from photosynthesis.vertex_runner import build_generation_task_specs
 from photosynthesis.vertex_runner import build_upscale_task_specs
@@ -642,3 +645,110 @@ def test_pilot_flushes_in_progress_false_on_unexpected_exception(monkeypatch):
   saved = store.read_json("state/pilot_upscale.json")
   assert saved is not None
   assert not saved["in_progress"]
+
+
+def test_root_store_resolution_and_prompt_hash_cache_invalidation(monkeypatch):
+  """Verifies root_store() and prompt_hash cache invalidation on prompt edits."""
+  bucket = FakeBucket("stage-bkt")
+  store_with_base = GcsRunStore(
+      bucket=bucket, prefix="photosynthesis/runs/run-1"
+  )
+  assert store_with_base.root_store().prefix == "photosynthesis"
+  store_no_base = GcsRunStore(bucket=bucket, prefix="runs/run-1")
+  assert not store_no_base.root_store().prefix
+  assert store_with_base.root_store().root_store().prefix == "photosynthesis"
+
+  # Base prefix containing "runs/" keeps exact base_prefix via from_bucket_spec.
+  fake_client = SimpleNamespace(bucket=FakeBucket)
+  nested_root = GcsRunStore.from_bucket_spec(
+      "gs://stage-bkt/runs/team-a", run_id="", gcs_client=fake_client
+  )
+  assert nested_root.root_store().prefix == "runs/team-a"
+  nested_run = GcsRunStore.from_bucket_spec(
+      "gs://stage-bkt/runs/team-a", run_id="run-99", gcs_client=fake_client
+  )
+  assert nested_run.prefix == "runs/team-a/runs/run-99"
+  assert nested_run.root_store().prefix == "runs/team-a"
+
+  client = FakeVertexClient()
+  dummy_img = Image.new("RGB", (600, 400), (255, 255, 255))
+  monkeypatch.setattr(
+      "photosynthesis.vertex_runner.download_pil_rgb",
+      lambda url, sess, check_dns=True: dummy_img,
+  )
+  monkeypatch.setattr(
+      "photosynthesis.gcs_store.download_pil_rgb",
+      lambda url, sess, check_dns=True: dummy_img,
+  )
+
+  items = [
+      CatalogItem(
+          id="SKU-HASH",
+          title="Oak Table",
+          image_link="https://cdn.example.com/table.jpg",
+          src_dims=[600, 400],
+          needs_upscale=True,
+      )
+  ]
+  # Default compute_catalog_gaps uses MODEL_FLASH_LITE.
+  gaps = compute_catalog_gaps(
+      items, {"https://cdn.example.com/table.jpg": [600, 400]}, 1500, 1500
+  )
+  assert gaps["cost_estimate_usd"]["upscale_model"] == MODEL_FLASH_LITE
+  assert gaps["cost_estimate_usd"]["generation_model"] == MODEL_FLASH_LITE
+
+  # Run pilot with default prompt -> writes prompt_hash to results JSONL.
+  run_upscale_pilot(
+      items,
+      store_with_base,
+      client,
+      model_name=MODEL_FLASH_LITE,
+      target_w=1500,
+      target_h=1500,
+      fit_mode="pad",
+      pilot_count=1,
+      check_dns=False,
+  )
+  recs = store_with_base.read_jsonl("results/step4_upscale_results.jsonl")
+  assert len(recs) == 1
+  assert len(recs[0]["prompt_hash"]) == 16
+
+  # Unchanged prompt reuses pilot output (already_complete=True).
+  specs_default = build_upscale_task_specs(items, 1500, 1500)
+  res_same = build_and_submit_vertex_batch(
+      step_tag="step4_upscale",
+      model_name=MODEL_FLASH_LITE,
+      task_specs=specs_default,
+      vertex_client=client,
+      store=store_with_base,
+      target_w=1500,
+      target_h=1500,
+      fit_mode="pad",
+      check_dns=False,
+  )
+  assert res_same["already_complete"]
+  assert res_same["reused_count"] == 1
+
+  # Editing upscale prompt invalidates cache and triggers fresh submission!
+  edited_cfg = get_default_prompt_config()
+  edited_cfg["upscale_prompt"] = "Brand new edited upscale prompt v2."
+  specs_edited = build_upscale_task_specs(
+      items, 1500, 1500, prompt_config=edited_cfg
+  )
+  assert specs_edited[0]["prompt_hash"] == short_sha(
+      "Brand new edited upscale prompt v2.", 16
+  )
+  res_edited = build_and_submit_vertex_batch(
+      step_tag="step4_upscale",
+      model_name=MODEL_FLASH_LITE,
+      task_specs=specs_edited,
+      vertex_client=client,
+      store=store_with_base,
+      target_w=1500,
+      target_h=1500,
+      fit_mode="pad",
+      check_dns=False,
+  )
+  assert not res_edited["already_complete"]
+  assert res_edited["reused_count"] == 0
+  assert res_edited["submitted_count"] == 1
