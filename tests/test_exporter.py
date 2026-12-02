@@ -551,7 +551,7 @@ def test_collect_status_and_export_emits_progress_phases():
 
 
 def test_cloud_console_url_builders_and_exporter_shard_links():
-  """Verifies Cloud Run and Vertex AI Cloud Console deep-link builders."""
+  """Verifies Cloud Run and Gemini Platform Cloud Console deep-link builders."""
   # Cloud Run Job execution URL + fallback when exec_id is absent.
   exec_url = build_cloud_run_console_url(
       project_id="my-gcp-proj",
@@ -580,7 +580,7 @@ def test_cloud_console_url_builders_and_exporter_shard_links():
   assert not build_cloud_run_console_url("", "us-central1", "job")
   assert not build_cloud_run_console_url("bad/proj", "us-central1", "job")
 
-  # Vertex AI Batch Prediction Job URL prefers human-readable project_id.
+  # Gemini Platform Batch Prediction Job URL prefers human-readable project_id.
   vertex_url = build_vertex_batch_console_url(
       "projects/999888/locations/global/batchPredictionJobs/777666",
       project_id="my-gcp-proj",
@@ -673,7 +673,7 @@ def test_cloud_console_url_builders_and_exporter_shard_links():
 def test_unknown_vertex_state_stays_active_and_never_false_succeeded(
     unknown_state: str,
 ):
-  """Verifies unknown Vertex AI states remain active instead of succeeded."""
+  """Verifies unknown Gemini Platform states remain active, not succeeded."""
   bucket = FakeBucket("stage-bkt")
   store = GcsRunStore(bucket=bucket, prefix="runs/r-unknown")
   store.write_json(

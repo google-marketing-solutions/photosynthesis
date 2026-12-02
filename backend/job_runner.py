@@ -111,7 +111,7 @@ class ProgressReporter:
     throttle_sec: Minimum interval in seconds between writes per GCS object.
     started_at: ISO-8601 UTC start timestamp preserved across updates.
     console_url: Cloud Run worker Cloud Console deep link retained on updates.
-    batch_console_urls: List of Vertex AI batch shard Cloud Console links.
+    batch_console_urls: List of Gemini Platform batch shard Cloud Console links.
   """
 
   def __init__(
@@ -265,7 +265,7 @@ class ProgressReporter:
       detail: Optional structured diagnostic metadata.
       error: Error description when `status` is `failed`.
       console_url: Optional Cloud Run console deep link to retain.
-      batch_console_urls: Optional list of Vertex AI batch console links.
+      batch_console_urls: Optional list of Gemini Platform batch console links.
 
     Returns:
       The persisted status payload if written immediately, or None if throttled.
@@ -518,7 +518,7 @@ def run_batch_upscale(
     check_dns: bool = True,
     project_id: str = "",
 ) -> dict[str, Any]:
-  """Runs Step 2B Lanczos or Vertex AI Batch upscale submission."""
+  """Runs Step 2B Lanczos or Gemini Platform Batch upscale submission."""
   target_w = int(meta.get("target_w", 1500))
   target_h = int(meta.get("target_h", 1500))
   fit_mode = str(params.get("fit_mode") or meta.get("fit_mode", "pad"))
@@ -577,7 +577,10 @@ def run_batch_generate(
     check_dns: bool = True,
     project_id: str = "",
 ) -> dict[str, Any]:
-  """Runs Step 3B Vertex AI Batch generation submission with live progress."""
+  """Runs Step 3B Batch generation submission with live progress.
+
+  Submits generation tasks to Gemini Platform Batch.
+  """
   target_w = int(meta.get("target_w", 1500))
   target_h = int(meta.get("target_h", 1500))
   fit_mode = str(params.get("fit_mode") or meta.get("fit_mode", "pad"))
@@ -805,7 +808,7 @@ def execute_action(
       else:
         done_msg = (
             f"Submitted {result.get('submitted_count', 0)} main upscale"
-            " request(s) to Vertex AI Batch."
+            " request(s) to Gemini Platform Batch."
         )
 
     elif action == "submit_generate":
@@ -833,7 +836,7 @@ def execute_action(
       else:
         done_msg = (
             f"Submitted {result.get('submitted_count', 0)} generation"
-            " request(s) to Vertex AI Batch."
+            " request(s) to Gemini Platform Batch."
         )
 
     elif action == "export":

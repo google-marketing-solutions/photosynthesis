@@ -315,7 +315,7 @@ def test_progress_endpoint_cache_control_and_sync_threadpool_routes(
 def test_batch_submission_persists_vertex_console_urls_in_worker_status(
     monkeypatch,
 ):
-  """Verifies batch dispatch records Vertex AI Cloud Console links."""
+  """Verifies batch dispatch records Gemini Platform Cloud Console links."""
   dummy_img = Image.new("RGB", (600, 400), (245, 245, 245))
   monkeypatch.setattr(
       "backend.job_runner.probe_urls_concurrent",

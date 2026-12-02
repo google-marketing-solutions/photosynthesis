@@ -449,7 +449,7 @@ const TARGET_SIZE_RE = /^\d+x\d+$/;
 
 const BATCH_STEPPER_LABELS: readonly string[] = [
   'Staging & Upload',
-  'Vertex AI Queue',
+  'Gemini Platform Queue',
   'Running Inference',
   'Unpack & Ready',
 ];
@@ -1691,7 +1691,7 @@ function phaseToLabel(phase: string): string {
     case 'lanczos_upscaling':
       return 'Lanczos Upscaling';
     case 'polling_batch':
-      return 'Checking Vertex AI';
+      return 'Checking Gemini Platform';
     case 'unpacking_outputs':
       return 'Unpacking Outputs';
     case 'building_zips':
@@ -2718,7 +2718,7 @@ function renderBatchSteppers(summary: ExportSummary): void {
           `(${step.succeededRequests} ok, ${step.failedRequests} failed).`;
       } else {
         fill.classList.add('indeterminate');
-        barNote = 'Vertex AI reports chunked counts near completion.';
+        barNote = 'Gemini Platform reports chunked counts near completion.';
       }
 
       track.appendChild(fill);
@@ -2730,7 +2730,7 @@ function renderBatchSteppers(summary: ExportSummary): void {
 
     const description =
       step?.stageDescription ||
-      'No Vertex AI Batch job submitted yet (Pilot or local Lanczos only).';
+      'No Gemini Platform Batch job submitted yet (Pilot or local Lanczos only).';
     card.appendChild(createEl('div', {className: 'muted'}, description));
 
     if (step != null && step.jobs.length > 0) {
@@ -2898,7 +2898,7 @@ function renderExportSummary(
       const detailsCell = createEl('td');
       if (jobList.length === 0) {
         detailsCell.textContent =
-          'No Vertex AI Batch job submitted (Pilot / Lanczos only).';
+          'No Gemini Platform Batch job submitted (Pilot / Lanczos only).';
       } else {
         const listWrap = createEl('div', {className: 'table-shard-list'});
         for (const job of jobList) {
@@ -2971,7 +2971,7 @@ function resetRunPanels(): void {
   document.getElementById('batch-steppers-container')?.replaceChildren();
   updateAutoRefreshStatus(
     'idle',
-    'Click "Refresh Status" to poll Vertex AI Batch jobs.',
+    'Click "Refresh Status" to poll Gemini Platform Batch jobs.',
   );
   const jobsBody = document.getElementById('batch-jobs-table-body');
   if (jobsBody) {
@@ -2980,7 +2980,7 @@ function resetRunPanels(): void {
       createEl(
         'td',
         {colspan: '3', className: 'muted'},
-        'Click "Refresh Status" to poll Vertex AI Batch jobs.',
+        'Click "Refresh Status" to poll Gemini Platform Batch jobs.',
       ),
     );
     jobsBody.replaceChildren(row);
@@ -3185,7 +3185,7 @@ function buildWorkerConsoleLinks(
     const only = batchConsoleUrls[0];
     if (only && only.consoleUrl) {
       links.push({
-        label: 'View Vertex AI Batch Job in Cloud Console ↗',
+        label: 'View Gemini Platform Batch Job in Cloud Console ↗',
         url: only.consoleUrl,
       });
     }
@@ -3193,7 +3193,7 @@ function buildWorkerConsoleLinks(
     for (const entry of batchConsoleUrls) {
       if (entry.consoleUrl) {
         links.push({
-          label: `View Vertex AI Batch Job (Shard ${entry.shard}) in Cloud Console ↗`,
+          label: `View Gemini Platform Batch Job (Shard ${entry.shard}) in Cloud Console ↗`,
           url: entry.consoleUrl,
         });
       }
@@ -3343,7 +3343,8 @@ async function pollBatchStageOnce(
         title: cardTitle,
         phase: 'completed',
         status: 'completed',
-        message: 'Submitted to Vertex AI Batch. Ready to monitor in Step 4.',
+        message:
+          'Submitted to Gemini Platform Batch. Ready to monitor in Step 4.',
         current: stepJobs.totalRequests,
         total: stepJobs.totalRequests,
         percent: 100,
@@ -3566,7 +3567,7 @@ function hydrateStep3BatchBox(
       message:
         worker?.message ||
         (hasSubmittedJobs
-          ? `Submitted ${batchInfo.jobs.length} Vertex AI Batch shard(s). Ready to monitor in Step 4.`
+          ? `Submitted ${batchInfo.jobs.length} Gemini Platform Batch shard(s). Ready to monitor in Step 4.`
           : 'Batch submission complete. Ready to monitor in Step 4.'),
       current: totalCount,
       total: totalCount,
@@ -3658,7 +3659,7 @@ async function pollExportOnce(
       title: 'Unpacking Outputs & Building ZIPs',
       phase: ws.phase || 'polling_batch',
       status: normalizeWorkerStatusState(ws.status),
-      message: ws.message || 'Checking Vertex AI Batch outputs...',
+      message: ws.message || 'Checking Gemini Platform Batch outputs...',
       current: ws.current,
       total: ws.total,
       percent: ws.percent,
@@ -4306,7 +4307,7 @@ async function loadRun(runId: string): Promise<void> {
         title: 'Unpacking Outputs & Building ZIPs',
         phase: ws.phase || 'polling_batch',
         status: normalizeWorkerStatusState(ws.status),
-        message: ws.message || 'Checking Vertex AI Batch outputs...',
+        message: ws.message || 'Checking Gemini Platform Batch outputs...',
         current: ws.current,
         total: ws.total,
         percent: ws.percent,
@@ -4676,7 +4677,7 @@ async function handleTriggerExport(): Promise<void> {
     title: 'Unpacking Outputs & Building ZIPs',
     phase: 'polling_batch',
     status: 'running',
-    message: 'Checking Vertex AI Batch job status...',
+    message: 'Checking Gemini Platform Batch job status...',
     current: 0,
     total: 0,
     percent: null,

@@ -110,7 +110,7 @@ gcloud services enable \
   --project="${PROJECT_ID}" \
   --quiet
 
-echo "==> [3/8] Ensuring Vertex AI and Cloud Build Service Agent identities exist..."
+echo "==> [3/8] Ensuring Gemini Platform and Cloud Build Service Agent identities exist..."
 for SERVICE_API in aiplatform.googleapis.com cloudbuild.googleapis.com; do
   gcloud beta services identity create \
     --service="${SERVICE_API}" \

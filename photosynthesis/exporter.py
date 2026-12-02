@@ -11,7 +11,11 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Vertex AI Batch output unpacker, chunked GCS ZIP builder, and CSV report."""
+"""Gemini Platform Batch output unpacker and exporter.
+
+Unpacks Batch outputs, builds chunked GCS ZIP archives, and writes the CSV
+report.
+"""
 
 import base64
 from collections.abc import Callable
@@ -129,13 +133,14 @@ def extract_req_sig_and_image(
 
 STAGE_DESCRIPTIONS = types.MappingProxyType({
     "not_submitted": (
-        "No Vertex AI Batch job submitted yet (Pilot or local Lanczos only)."
+        "No Gemini Platform Batch job submitted yet"
+        " (Pilot or local Lanczos only)."
     ),
     "queued": (
-        "Queued in Vertex AI Serverless Batch for 50% discounted capacity"
-        " (typically 2–10 min)."
+        "Queued in Gemini Platform Serverless Batch for 50% discounted"
+        " capacity (typically 2–10 min)."
     ),
-    "running": "Running Gemini batch inference on Vertex AI.",
+    "running": "Running batch inference on Gemini Platform.",
     "succeeded": (
         "Batch inference succeeded and outputs are unpacked in Cloud Storage."
     ),
@@ -148,8 +153,8 @@ STAGE_DESCRIPTIONS = types.MappingProxyType({
         " and failed tasks can be retried."
     ),
     "failed": (
-        "Vertex AI Batch job failed or was cancelled. Review errors or retry"
-        " failed tasks."
+        "Gemini Platform Batch job failed or was cancelled. Review errors or"
+        " retry failed tasks."
     ),
 })
 
@@ -175,7 +180,7 @@ def _compute_elapsed_sec(
 def _extract_completion_stats(
     stats_obj: Any, total_reqs: int
 ) -> dict[str, int]:
-  """Extracts structured completion counters from a Vertex BatchJob object."""
+  """Extracts structured completion counters from a BatchJob object."""
   if not stats_obj:
     return {
         "total": total_reqs,
@@ -204,7 +209,7 @@ def _extract_completion_stats(
 
 
 def _to_completion_stats_dict(stats: dict[str, int]) -> dict[str, int]:
-  """Converts internal stats counters to Vertex completion_stats field names."""
+  """Converts internal stats counters to completion_stats field names."""
   return {
       "successful_count": int(stats.get("succeeded", 0) or 0),
       "failed_count": int(stats.get("failed", 0) or 0),
@@ -357,7 +362,7 @@ def summarize_persisted_batch_state(
   Args:
     state: Persisted batch state dictionary loaded from GCS, or None.
     project_id: Optional GCP project ID used as an override/fallback when
-      building Vertex AI Cloud Console deep links.
+      building Gemini Platform Cloud Console deep links.
 
   Returns:
     Enriched batch step summary dictionary, or None when `state` is empty or
@@ -394,7 +399,7 @@ def poll_and_unpack_batch_step(
     project_id: str = "",
     unpack_outputs: bool = True,
 ) -> dict[str, Any]:
-  """Polls Vertex AI Batch jobs for step_tag and optionally unpacks shards.
+  """Polls step_tag Gemini Platform Batch jobs and optionally unpacks shards.
 
   Args:
     step_tag: Pipeline step identifier (`step4_upscale` or `step5_generate`).
@@ -445,7 +450,7 @@ def poll_and_unpack_batch_step(
 
     if vertex_client is None:
       raise RuntimeError(
-          "Vertex AI client is required to poll active batch jobs."
+          "Gemini Platform client is required to poll active batch jobs."
       )
     job_obj = vertex_client.batches.get(name=jb["job_name"])
     st_str = str(getattr(job_obj.state, "value", job_obj.state)).rsplit(".", 1)[
@@ -988,7 +993,7 @@ def collect_status_and_export(
     project_id: str = "",
     unpack_outputs: bool = True,
 ) -> dict[str, Any]:
-  """Polls Vertex AI batch steps, unpacks finished shards, and exports ZIPs.
+  """Polls Gemini Platform batches, unpacks finished shards, and exports ZIPs.
 
   Args:
     store: Backing GCS run store.
@@ -1011,7 +1016,7 @@ def collect_status_and_export(
   if progress_cb is not None:
     progress_cb({
         "phase": "polling_batch",
-        "message": "Checking Vertex AI Batch job status...",
+        "message": "Checking Gemini Platform Batch job status...",
         "current": 0,
         "total": 0,
     })

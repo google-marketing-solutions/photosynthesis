@@ -441,14 +441,14 @@ class GcsRunStore:
   def check_vertex_service_agent_iam(
       self, project_number: str | None = None
   ) -> dict[str, Any]:
-    """Checks whether the Vertex AI Service Agent can access this bucket."""
+    """Checks Gemini Platform Service Agent bucket access."""
     if not project_number:
       return {
           "checked": False,
           "ok": True,
           "message": (
-              "Project number not supplied; skipped Vertex AI Service Agent"
-              " bucket IAM check."
+              "Project number not supplied; skipped Gemini Platform Service"
+              " Agent bucket IAM check."
           ),
       }
     agent_member = (
@@ -472,7 +472,7 @@ class GcsRunStore:
               "member": agent_member,
               "role": binding.get("role"),
               "message": (
-                  f"Vertex AI Service Agent has {binding.get('role')} on"
+                  f"Gemini Platform Service Agent has {binding.get('role')} on"
                   f" gs://{self.bucket_name}."
               ),
           }
@@ -486,7 +486,7 @@ class GcsRunStore:
           "ok": False,
           "member": agent_member,
           "message": (
-              f"Vertex AI Service Agent ({agent_member}) is missing"
+              f"Gemini Platform Service Agent ({agent_member}) is missing"
               f" roles/storage.objectUser on gs://{self.bucket_name}."
           ),
           "remediation": remediation,

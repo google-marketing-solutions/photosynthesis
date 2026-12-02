@@ -21,7 +21,8 @@ import re
 from typing import Any
 import urllib.parse
 
-# Supported execution models and standard Vertex AI list rates (USD / 1M tok).
+# Supported execution models and standard Gemini Platform list rates
+# (USD / 1M tok).
 MODEL_LANCZOS = "lanczos"
 MODEL_FLASH_LITE = "gemini-3.1-flash-lite-image"
 MODEL_FLASH_IMAGE = "gemini-3.1-flash-image"
@@ -200,7 +201,7 @@ def parse_target_size(size_str: str) -> tuple[int, int]:
 
 
 def closest_aspect_ratio(width: int, height: int) -> str:
-  """Returns the closest Vertex AI supported aspect ratio label."""
+  """Returns the closest Gemini Platform supported aspect ratio label."""
   ratio = width / max(1, height)
   return min(ASPECT_RATIOS, key=lambda key: abs(ASPECT_RATIOS[key] - ratio))
 
@@ -208,7 +209,7 @@ def closest_aspect_ratio(width: int, height: int) -> str:
 def pick_vertex_image_size(
     target_w: int, target_h: int, model_name: str = ""
 ) -> str:
-  """Selects a valid Vertex AI image_size enum ('1K', '2K', or '4K')."""
+  """Selects a valid Gemini Platform image_size enum ('1K', '2K', or '4K')."""
   # gemini-3.1-flash-lite-image only supports 1K (2K/4K return 400).
   if "flash-lite" in (model_name or ""):
     return "1K"
@@ -393,7 +394,7 @@ def build_vertex_batch_console_url(
     job_name: str,
     project_id: str = "",
 ) -> str:
-  """Builds a validated Cloud Console URL for a Vertex AI Batch job."""
+  """Builds a validated Cloud Console URL for a Gemini Platform Batch job."""
   match = _VERTEX_BATCH_JOB_RE.fullmatch((job_name or "").strip())
   if not match:
     return ""
@@ -416,7 +417,10 @@ def build_vertex_batch_console_url(
 
 
 def build_vertex_batch_list_console_url(project_id: str) -> str:
-  """Builds a validated Cloud Console URL for the Vertex AI Batch job list."""
+  """Builds a validated Cloud Console URL for the batch job list.
+
+  Targets the Gemini Platform Batch job list.
+  """
   proj = (project_id or "").strip()
   if not _is_valid_gcp_project(proj):
     return ""

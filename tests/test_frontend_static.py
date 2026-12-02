@@ -117,3 +117,51 @@ def test_fastapi_serves_frontend_and_static_assets_with_security_headers():
   css = client.get("/static/styles.css")
   assert css.status_code == 200
   assert "--primary" in css.text
+
+
+def test_no_legacy_branding_in_source_and_docs():
+  """Ensures Gemini Platform branding replaces legacy product names."""
+  repo_root = FRONTEND_DIR.parent
+  legacy_re = re.compile(
+      r"(?:"
+      + r"vertex\s+"
+      + r"ai|"
+      + r"gemini\s+enterprise\s+"
+      + r"agent\s+platform|"
+      + r"\bge"
+      + r"ap\b)",
+      re.IGNORECASE,
+  )
+  static_files = [
+      repo_root / "frontend" / "index.html",
+      repo_root / "frontend" / "app.ts",
+      repo_root / "frontend" / "styles.css",
+      repo_root / "frontend" / "app_test.ts",
+      repo_root / "README.md",
+      repo_root / "DESIGN.md",
+      repo_root / "pyproject.toml",
+      repo_root / "deploy.sh",
+  ]
+  # Google3-only metadata files are excluded by Copybara when exported to GoB.
+  optional_internal_files = [p for p in (repo_root / "GTECH",) if p.is_file()]
+  py_files = sorted(
+      list((repo_root / "photosynthesis").glob("*.py"))
+      + list((repo_root / "backend").glob("*.py"))
+      + list((repo_root / "tests").glob("*.py"))
+  )
+
+  for file_path in static_files + optional_internal_files + py_files:
+    text = file_path.read_text(encoding="utf-8")
+    assert not legacy_re.search(
+        text
+    ), f"Legacy branding found in {file_path.relative_to(repo_root)}"
+
+  for branded_path in (
+      repo_root / "frontend" / "index.html",
+      repo_root / "frontend" / "app.ts",
+      repo_root / "README.md",
+      repo_root / "DESIGN.md",
+      repo_root / "pyproject.toml",
+      repo_root / "deploy.sh",
+  ):
+    assert "Gemini Platform" in branded_path.read_text(encoding="utf-8")

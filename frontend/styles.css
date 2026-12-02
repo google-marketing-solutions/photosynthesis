@@ -1096,6 +1096,8 @@ code {
   line-height: 1.25;
   color: var(--muted);
   font-weight: 600;
+  overflow-wrap: break-word;
+  text-wrap: balance;
 }
 
 .mini-step.active .mini-step-label {

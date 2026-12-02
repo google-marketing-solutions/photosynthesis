@@ -311,7 +311,9 @@ def build_parser() -> argparse.ArgumentParser:
   """Constructs the CLI argument parser."""
   parser = argparse.ArgumentParser(
       prog="photosynthesis",
-      description="GMC Partner Image Optimiser CLI (Vertex AI Batch + GCS).",
+      description=(
+          "GMC Partner Image Optimiser CLI (Gemini Platform Batch + GCS)."
+      ),
   )
   sub = parser.add_subparsers(dest="command", required=True)
 
@@ -345,7 +347,10 @@ def build_parser() -> argparse.ArgumentParser:
   p_pil.add_argument("--fit-mode", default="", choices=["", "pad", "crop"])
   p_pil.add_argument("--count", type=int, default=10)
 
-  p_sub = sub.add_parser("submit-batch", help="Submit Vertex AI Batch job.")
+  p_sub = sub.add_parser(
+      "submit-batch",
+      help="Submit Gemini Platform Batch job.",
+  )
   p_sub.add_argument("--project", required=True)
   p_sub.add_argument("--bucket", required=True)
   p_sub.add_argument("--run-id", required=True)
@@ -357,7 +362,7 @@ def build_parser() -> argparse.ArgumentParser:
   p_sub.add_argument("--retry-failed-only", action="store_true")
   p_sub.add_argument("--force", action="store_true")
 
-  p_st = sub.add_parser("status", help="Poll Vertex AI Batch status.")
+  p_st = sub.add_parser("status", help="Poll Gemini Platform Batch status.")
   p_st.add_argument("--project", required=True)
   p_st.add_argument("--bucket", required=True)
   p_st.add_argument("--run-id", required=True)

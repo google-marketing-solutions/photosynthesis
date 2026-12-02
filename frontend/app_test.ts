@@ -412,7 +412,7 @@ describe('response parsers', () => {
       upscale_batch: {
         code: 'still_running',
         stage: 'running',
-        stage_description: 'Running Gemini batch inference on Vertex AI.',
+        stage_description: 'Running batch inference on Gemini Platform.',
         total_requests: 16,
         completed_requests: 10,
         succeeded_requests: 9,
@@ -592,7 +592,7 @@ describe('progress & stepper formatting helpers', () => {
     assert.equal(links.length, 2);
     assert.equal(
       links[0]?.label,
-      'View Vertex AI Batch Job in Cloud Console ↗',
+      'View Gemini Platform Batch Job in Cloud Console ↗',
     );
     assert.equal(links[1]?.label, 'View Worker in Cloud Console ↗');
 

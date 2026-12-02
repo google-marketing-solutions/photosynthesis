@@ -208,7 +208,7 @@ class PilotRequest(BaseModel):
 
 
 class BatchSubmitRequest(BaseModel):
-  """Request body for Step 2B or Step 3B Vertex AI Batch / Lanczos run."""
+  """Request body for Step 2B or Step 3B Gemini Platform Batch / Lanczos run."""
 
   step: str = Field(..., pattern="^(upscale|generate)$")
   confirm: bool = False
@@ -351,7 +351,7 @@ class AppContext:
     )
 
   def get_vertex_client(self) -> Any:
-    """Returns a Vertex AI client instance."""
+    """Returns a Gemini Platform client instance."""
     if self._vertex_client_factory is not None:
       return self._vertex_client_factory()
     if not self.config.project_id:

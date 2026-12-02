@@ -14,10 +14,10 @@ flowchart LR
   User["Operator Browser / CLI"] -->|"IAM Auth / Proxy"| CRSvc["Cloud Run Service (FastAPI + Vanilla UI)"]
   CRSvc -->|"Validate & Read"| Sheets["Google Sheets / CSV Upload"]
   CRSvc -->|"State, Cache, Pilot QA"| GCS["GCS Staging Bucket (Auto-TTL)"]
-  CRSvc -->|"Real-Time Pilot (<=10 SKUs)"| VertexOnline["Vertex AI Gemini (global)"]
+  CRSvc -->|"Real-Time Pilot (<=10 SKUs)"| VertexOnline["Gemini Platform (global)"]
   CRSvc -->|"Dispatch Heavy Work"| CRJob["Cloud Run Job Worker"]
   CRJob -->|"Stage JPEGs & JSONL (<=150k)"| GCS
-  CRJob -->|"50% Batch Inference"| VertexBatch["Vertex AI Batch Prediction"]
+  CRJob -->|"50% Batch Inference"| VertexBatch["Gemini Platform Batch Prediction"]
   VertexBatch -->|"predictions.jsonl"| GCS
   CRJob -->|"Unpack, Pad 1500x1500, Chunked ZIPs + CSV"| GCS
   GCS -->|"Authenticated Download / gcloud storage cp"| User
@@ -46,8 +46,8 @@ flowchart LR
 :                                   : `crop`).                                 :
 | `photosynthesis/gcs_store.py`     | Run-scoped GCS persistence               |
 :                                   : (`runs/<run_id>/...`), source staging    :
-:                                   : cache, Signed URL helper, Vertex AI      :
-:                                   : Service Agent IAM check.                 :
+:                                   : cache, Signed URL helper, Gemini         :
+:                                   : Platform Service Agent IAM check.        :
 | `photosynthesis/vertex_runner.py` | Actual-selected-model preflight,         |
 :                                   : real-time Pilot QA, 32-thread `$0`       :
 :                                   : Lanczos worker, JSONL sharding           :

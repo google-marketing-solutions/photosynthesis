@@ -19,7 +19,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "photosynthesis"
 version = "1.0.0"
-description = "Self-hosted Cloud Run Web App, Jobs, and CLI for GMC product image upscaling and category-routed studio/lifestyle image generation via Vertex AI Batch Inference."
+description = "Self-hosted Cloud Run Web App, Jobs, and CLI for GMC product image upscaling and category-routed studio/lifestyle image generation via Gemini Platform Batch Inference."
 readme = "README.md"
 requires-python = ">=3.11"
 license = { text = "Apache-2.0" }

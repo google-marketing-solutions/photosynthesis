@@ -11,7 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Vertex AI Gemini image generation pilots, Lanczos worker, and Batch jobs."""
+"""Gemini Platform image generation pilots, Lanczos worker, and Batch jobs."""
 
 from collections import Counter
 from collections.abc import Callable
@@ -78,9 +78,14 @@ class RatePacer:
 
 
 def create_vertex_client(project: str, credentials: Any = None) -> genai.Client:
-  """Creates a Vertex AI google-genai client targeting location='global'."""
+  """Creates a Gemini Platform google-genai client.
+
+  Targets `location='global'`.
+  """
   if not project or not project.strip():
-    raise ValueError("GCP project ID is required to initialize Vertex AI.")
+    raise ValueError(
+        "GCP project ID is required to initialize Gemini Platform."
+    )
   return genai.Client(
       vertexai=True,
       project=project.strip(),
@@ -92,7 +97,7 @@ def create_vertex_client(project: str, credentials: Any = None) -> genai.Client:
 def preflight_check_models(
     vertex_client: Any, models: list[str]
 ) -> dict[str, dict[str, Any]]:
-  """Probes each actually selected Gemini model on Vertex AI."""
+  """Probes each actually selected Gemini model on Gemini Platform."""
   results: dict[str, dict[str, Any]] = {}
   unique_models = list(dict.fromkeys(m for m in models if m))
   for model_name in unique_models:
@@ -105,7 +110,7 @@ def preflight_check_models(
     if vertex_client is None:
       results[model_name] = {
           "ok": False,
-          "message": "Vertex AI client is not initialized.",
+          "message": "Gemini Platform client is not initialized.",
       }
       continue
     try:
@@ -114,7 +119,9 @@ def preflight_check_models(
       )
       results[model_name] = {
           "ok": True,
-          "message": f"Model '{model_name}' reachable on Vertex AI (global).",
+          "message": (
+              f"Model '{model_name}' reachable on Gemini Platform (global)."
+          ),
       }
     except Exception as exc:
       results[model_name] = {
@@ -295,7 +302,7 @@ def call_gemini_image_online(
     pacer: RatePacer | None = None,
     max_retries: int = 5,
 ) -> tuple[Image.Image, int, int, float]:
-  """Calls Vertex AI Gemini online image generation for visual pilot QA."""
+  """Calls Gemini Platform online image generation for visual pilot QA."""
   buf = io.BytesIO()
   src_im.convert("RGB").save(buf, format="PNG")
   aspect = closest_aspect_ratio(target_w, target_h)
@@ -1284,13 +1291,14 @@ def build_and_submit_vertex_batch(
       batch state idempotently if already submitted; otherwise skips already
       completed pilot/previous task keys.
     - retry_failed_only=True: preserves every task_key with status == 'ok' in
-      results/<step_tag>_results.jsonl and submits a new Vertex AI Batch job
-      strictly for missing or previously failed task keys (avoiding re-billing).
+      results/<step_tag>_results.jsonl and submits a new Gemini Platform Batch
+      job strictly for missing or previously failed task keys (avoiding
+      re-billing).
     - force_resubmit=True: clears reusable skip filter and submits all tasks.
 
   Args:
     step_tag: Pipeline step identifier (`step4_upscale` or `step5_generate`).
-    model_name: Vertex AI Gemini image model identifier.
+    model_name: Gemini Platform image model identifier.
     task_specs: Task specifications generated for the batch step.
     vertex_client: Initialized google-genai client.
     store: Backing GCS run store.
@@ -1439,7 +1447,7 @@ def build_and_submit_vertex_batch(
       progress_cb({
           "phase": "building_jsonl",
           "message": (
-              "Building & uploading Vertex AI JSONL shard"
+              "Building & uploading Gemini Platform JSONL shard"
               f" ({local_idx}/{total_shards})..."
           ),
           "current": local_idx,
@@ -1485,7 +1493,7 @@ def build_and_submit_vertex_batch(
       progress_cb({
           "phase": "submitting_batch",
           "message": (
-              "Submitting Vertex AI Batch job"
+              "Submitting Gemini Platform Batch job"
               f" (shard {local_idx}/{total_shards})..."
           ),
           "current": local_idx,

@@ -3,7 +3,7 @@
 Self-hosted **Cloud Run Web App**, **Cloud Run Job Worker**, and **Python CLI**
 that helps retailers and delivery partners remediate Google Merchant Center
 (GMC) product image gaps at scale inside their own Google Cloud project using
-**Vertex AI Gemini Serverless Batch Inference** (50% batch pricing) or **$0.00
+**Gemini Platform Serverless Batch Inference** (50% batch pricing) or **$0.00
 Pillow Lanczos** resizing.
 
 > **Disclaimer:** This is not an officially supported Google product. Copyright
@@ -45,10 +45,10 @@ Pillow Lanczos** resizing.
     -   Supports `RETRY_FAILED_ONLY` to retry only failed/missing SKUs without
         re-billing previously succeeded items.
 4.  **Chunked ZIP Deliverables & Cost Manifest (Step 4)**
-    -   Unpacks Vertex AI `predictions.jsonl` shards to Cloud Storage, packages
-        `2,500`-image `ZIP_STORED` archives, and outputs a 14-column CSV
-        manifest (`image_manifest_and_cost_report.csv`) with exact token and USD
-        cost accounting.
+    -   Unpacks Gemini Platform `predictions.jsonl` shards to Cloud Storage,
+        packages `2,500`-image `ZIP_STORED` archives, and outputs a 14-column
+        CSV manifest (`image_manifest_and_cost_report.csv`) with exact token and
+        USD cost accounting.
 
 --------------------------------------------------------------------------------
 
@@ -126,8 +126,8 @@ What `deploy.sh` provisions automatically (idempotently):
     `photosynthesis-runner@<PROJECT>.iam.gserviceaccount.com` for Cloud Run
     runtime and `photosynthesis-builder@<PROJECT>.iam.gserviceaccount.com` for
     regional Cloud Build (avoiding reliance on the default Compute Engine SA) —
-    and grants `roles/storage.objectUser` on the bucket to the Vertex AI Service
-    Agent (`service-<NUM>@gcp-sa-aiplatform.iam.gserviceaccount.com`).
+    and grants `roles/storage.objectUser` on the bucket to the Gemini Platform
+    Service Agent (`service-<NUM>@gcp-sa-aiplatform.iam.gserviceaccount.com`).
 4.  Builds one multi-stage container image (compiling the
     zero-runtime-dependency TypeScript UI and packaging a slim Python runtime)
     and deploys both the **Cloud Run Web Service** (`photosynthesis`) and the
@@ -166,7 +166,7 @@ photosynthesis audit --input catalog.csv \
 photosynthesis pilot --project YOUR_PROJECT --bucket gs://YOUR_BUCKET/photosynthesis \
   --run-id demo-01 --step upscale --model gemini-3.1-flash-image --count 5
 
-# 4. Submit Serverless Vertex AI Batch (supports --retry-failed-only)
+# 4. Submit Serverless Gemini Platform Batch (supports --retry-failed-only)
 photosynthesis submit-batch --project YOUR_PROJECT --bucket gs://YOUR_BUCKET/photosynthesis \
   --run-id demo-01 --step generate --model gemini-3.1-flash-image
 

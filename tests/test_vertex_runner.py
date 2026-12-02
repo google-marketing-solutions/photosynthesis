@@ -11,7 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Unit tests for GCS store, gap sizing, pilot QA, and Vertex AI Batch logic."""
+"""Unit tests for GCS store, gap sizing, pilot QA, and Batch submission."""
 
 import io
 import json
@@ -89,7 +89,7 @@ class FakeBucket:
 
 
 class FakeVertexClient:
-  """Mock Vertex AI google-genai client recording online and batch calls."""
+  """Mock Gemini Platform google-genai client for online and batch calls."""
 
   def __init__(self):
     self.online_models_called: list[str] = []
@@ -476,7 +476,7 @@ def test_pilot_generate_precomputes_tasks_and_persists_incrementally(
 
 
 def test_vertex_batch_and_lanczos_emit_progress_phases(monkeypatch):
-  """Verifies Vertex batch submission and Lanczos emit ordered phase events."""
+  """Verifies batch submission and Lanczos emit ordered phase events."""
   bucket = FakeBucket("stage-bkt")
   store = GcsRunStore(bucket=bucket, prefix="runs/r-batch-prog")
   client = FakeVertexClient()
