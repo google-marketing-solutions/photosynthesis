@@ -44,8 +44,7 @@ from photosynthesis.models import parse_iso_utc
 from photosynthesis.models import sanitize_csv_cell
 from photosynthesis.models import short_sha
 from photosynthesis.models import to_iso_utc
-from photosynthesis.prober import fit_to_target
-from PIL import Image
+from photosynthesis.prober import resize_image_bytes_to_jpeg
 
 logger = logging.getLogger(__name__)
 
@@ -599,12 +598,9 @@ def poll_and_unpack_batch_step(
 
       try:
         raw_bytes = base64.b64decode(b64_str)
-        with Image.open(io.BytesIO(raw_bytes)) as opened_im:
-          raw_im = opened_im.convert("RGB")
-        fin_im = fit_to_target(raw_im, _tw, _th, _fmode)
-        jbuf = io.BytesIO()
-        fin_im.save(jbuf, format="JPEG", quality=92)
-        jpeg_bytes = jbuf.getvalue()
+        jpeg_bytes, _ = resize_image_bytes_to_jpeg(
+            raw_bytes, _tw, _th, fit_mode=_fmode, quality=92
+        )
 
         in_tok, out_tok, total_req_usd = compute_usage_cost(
             usage, _model, _tw, _th, is_batch=True

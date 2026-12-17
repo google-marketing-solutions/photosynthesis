@@ -14,15 +14,21 @@
 """Unit tests for SSRF-safe prober, image download cap, and pad/crop sizing."""
 
 import io
+import struct
 from unittest import mock
+import zlib
 
 from photosynthesis import prober
 from photosynthesis.prober import download_pil_rgb
+from photosynthesis.prober import extract_image_metadata
 from photosynthesis.prober import fit_to_target
 from photosynthesis.prober import probe_url_dimensions
 from photosynthesis.prober import probe_urls_concurrent
+from photosynthesis.prober import resize_image_bytes_to_jpeg
 from photosynthesis.prober import verify_dns_public_ip
 from PIL import Image
+from PIL import IptcImagePlugin
+from PIL import PngImagePlugin
 import pytest
 
 
@@ -156,3 +162,200 @@ def test_probe_urls_concurrent_emits_progress_events():
   )
   assert len(cached_events) == 1
   assert "already cached" in str(cached_events[0]["message"]).lower()
+
+
+_SAMPLE_GEMINI_XMP = (
+    b'<x:xmpmeta xmlns:x="adobe:ns:meta/">'
+    b'<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">'
+    b"<rdf:Description "
+    b'xmlns:Iptc4xmpExt="http://iptc.org/std/Iptc4xmpExt/2008-02-29/" '
+    b'xmlns:photoshop="http://ns.adobe.com/photoshop/1.0/" '
+    b"Iptc4xmpExt:DigitalSourceType="
+    b'"http://cv.iptc.org/newscodes/digitalsourcetype/trainedAlgorithmicMedia" '
+    b'photoshop:Credit="Made with Google AI"/>'
+    b"</rdf:RDF></x:xmpmeta>"
+)
+
+
+def _make_sample_iptc_iim(credit: bytes = b"Made with Google AI") -> bytes:
+  """Builds a minimal IPTC-IIM dataset (2:110 Credit)."""
+  return b"\x1c\x02\x6e" + struct.pack(">H", len(credit)) + credit
+
+
+def _make_photoshop_8bim_iptc(iptc_iim: bytes) -> bytes:
+  """Wraps raw IPTC-IIM bytes inside a Photoshop 8BIM 0x0404 resource block."""
+  pad = b"\x00" if len(iptc_iim) % 2 else b""
+  return (
+      b"8BIM\x04\x04\x00\x00"
+      + struct.pack(">I", len(iptc_iim))
+      + iptc_iim
+      + pad
+  )
+
+
+def _append_png_chunk_before_iend(
+    png_bytes: bytes, chunk_type: bytes, payload: bytes
+) -> bytes:
+  """Inserts a valid PNG chunk immediately before the trailing IEND chunk."""
+  iend_len = 12  # 4-byte length + b"IEND" + 4-byte CRC32
+  crc = zlib.crc32(chunk_type + payload) & 0xFFFFFFFF
+  chunk = (
+      struct.pack(">I", len(payload))
+      + chunk_type
+      + payload
+      + struct.pack(">I", crc)
+  )
+  return png_bytes[:-iend_len] + chunk + png_bytes[-iend_len:]
+
+
+def _make_gemini_png_bytes(
+    w: int = 800,
+    h: int = 600,
+    *,
+    raw_iptc_without_8bim: bool = False,
+    exif_orientation: int | None = None,
+    xmp_after_idat: bool = False,
+) -> bytes:
+  """Builds a Gemini-style PNG fixture containing XMP, IPTC, and EXIF chunks."""
+  iptc_iim = _make_sample_iptc_iim()
+  iptc_blob = (
+      iptc_iim if raw_iptc_without_8bim else _make_photoshop_8bim_iptc(iptc_iim)
+  )
+  pnginfo = PngImagePlugin.PngInfo()
+  if not xmp_after_idat:
+    pnginfo.add_itxt("XML:com.adobe.xmp", _SAMPLE_GEMINI_XMP.decode("utf-8"))
+  pnginfo.add_text(
+      "Raw profile type iptc",
+      f"\nIPTC profile\n{len(iptc_blob):8d}\n{iptc_blob.hex()}\n",
+      zip=True,
+  )
+  exif_obj = Image.Exif()
+  exif_obj[0x013B] = "Made with Google AI"  # Artist
+  if exif_orientation is not None:
+    exif_obj[0x0112] = exif_orientation
+  exif_bytes = exif_obj.tobytes()
+  pnginfo.add_text(
+      "Raw profile type APP1",
+      f"\ngeneric profile\n{len(exif_bytes):8d}\n{exif_bytes.hex()}\n",
+      zip=True,
+  )
+  buf = io.BytesIO()
+  src_im = Image.new("RGB", (w, h), color=(240, 240, 240))
+  # Paint a red top band so orientation transposes are observable in pixels.
+  for y in range(min(40, h)):
+    for x in range(w):
+      src_im.putpixel((x, y), (220, 20, 20))
+  src_im.save(buf, format="PNG", pnginfo=pnginfo)
+  data = buf.getvalue()
+  if xmp_after_idat:
+    itxt_payload = b"XML:com.adobe.xmp\x00\x00\x00\x00\x00" + _SAMPLE_GEMINI_XMP
+    data = _append_png_chunk_before_iend(data, b"iTXt", itxt_payload)
+  return data
+
+
+@pytest.mark.parametrize("fit_mode", ("pad", "crop"))
+@pytest.mark.parametrize("raw_iptc_without_8bim", (False, True))
+def test_resize_image_bytes_to_jpeg_preserves_png_xmp_iptc_and_exif(
+    fit_mode: str,
+    raw_iptc_without_8bim: bool,
+):
+  """Verifies PNG-to-JPEG resize preserves XMP, IPTC-IIM, and upright EXIF."""
+  png_bytes = _make_gemini_png_bytes(
+      800,
+      600,
+      raw_iptc_without_8bim=raw_iptc_without_8bim,
+      exif_orientation=6,
+  )
+  jpeg_bytes, dims = resize_image_bytes_to_jpeg(
+      png_bytes, 1500, 1500, fit_mode=fit_mode, quality=92
+  )
+  assert dims == (1500, 1500)
+
+  with Image.open(io.BytesIO(jpeg_bytes)) as out_im:
+    assert out_im.format == "JPEG"
+    assert out_im.size == (1500, 1500)
+    assert out_im.info.get("xmp") == _SAMPLE_GEMINI_XMP
+    assert IptcImagePlugin.getiptcinfo(out_im) == {
+        (2, 110): b"Made with Google AI"
+    }
+    out_exif = out_im.getexif()
+    assert out_exif.get(0x013B) == "Made with Google AI"
+    # Orientation must be normalized to upright after exif_transpose.
+    assert out_exif.get(0x0112) == 1
+    if fit_mode == "crop":
+      # Orientation 6 rotates 90 deg CW: original red top band moves to right.
+      right_px = out_im.getpixel((1485, 750))
+      top_px = out_im.getpixel((750, 15))
+      assert right_px[0] > 180 and right_px[1] < 80
+      assert top_px[0] > 200 and top_px[1] > 200
+
+
+def test_extract_image_metadata_reads_post_idat_png_chunks():
+  """Verifies post-IDAT PNG iTXt XMP chunks are loaded before extraction."""
+  png_bytes = _make_gemini_png_bytes(400, 400, xmp_after_idat=True)
+  with Image.open(io.BytesIO(png_bytes)) as opened_im:
+    # Before load(), Pillow has not scanned chunks after IDAT.
+    assert "xmp" not in opened_im.info
+    meta = extract_image_metadata(opened_im)
+  assert meta.xmp == _SAMPLE_GEMINI_XMP
+
+  jpeg_bytes, dims = resize_image_bytes_to_jpeg(png_bytes, 800, 800)
+  assert dims == (800, 800)
+  with Image.open(io.BytesIO(jpeg_bytes)) as out_im:
+    assert out_im.info.get("xmp") == _SAMPLE_GEMINI_XMP
+
+
+def test_resize_image_bytes_to_jpeg_preserves_jpeg_xmp_and_app13_and_fastpath():
+  """Verifies JPEG resize keeps XMP/APP13 and same-size JPEG passes through."""
+  iptc_iim = _make_sample_iptc_iim()
+  app13_payload = b"Photoshop 3.0\x00" + _make_photoshop_8bim_iptc(iptc_iim)
+  app13_seg = (
+      b"\xff\xed" + struct.pack(">H", len(app13_payload) + 2) + app13_payload
+  )
+  src_buf = io.BytesIO()
+  Image.new("RGB", (1024, 1024), color=(200, 210, 220)).save(
+      src_buf,
+      format="JPEG",
+      quality=92,
+      xmp=_SAMPLE_GEMINI_XMP,
+      extra=app13_seg,
+  )
+  src_jpeg = src_buf.getvalue()
+
+  # Resized JPEG retains XMP and APP13 IPTC-IIM.
+  resized_bytes, dims = resize_image_bytes_to_jpeg(
+      src_jpeg, 1500, 1500, fit_mode="pad", quality=92
+  )
+  assert dims == (1500, 1500)
+  with Image.open(io.BytesIO(resized_bytes)) as out_im:
+    assert out_im.size == (1500, 1500)
+    assert out_im.info.get("xmp") == _SAMPLE_GEMINI_XMP
+    assert IptcImagePlugin.getiptcinfo(out_im) == {
+        (2, 110): b"Made with Google AI"
+    }
+
+  # Exact same-dimension upright JPEG takes lossless passthrough fast-path.
+  same_bytes, same_dims = resize_image_bytes_to_jpeg(
+      src_jpeg, 1024, 1024, fit_mode="pad", quality=92
+  )
+  assert same_dims == (1024, 1024)
+  assert same_bytes == src_jpeg
+
+
+def test_extract_image_metadata_handles_oversized_xmp_and_corrupt_profiles():
+  """Verifies oversized XMP, malformed profiles, and non-RGB ICC are skipped."""
+  im = Image.new("RGB", (64, 64), color=(10, 20, 30))
+  im.info["xmp"] = b"x" * 70000  # Exceeds JPEG APP1 65504-byte limit.
+  im.info["Raw profile type iptc"] = "\nIPTC profile\n      10\nnot-hex!!\n"
+  im.info["Raw profile type APP1"] = "\ngeneric profile\n     999\nabcd\n"
+  im.info["icc_profile"] = b"\x00" * 16 + b"CMYK" + b"\x00" * 16
+
+  meta = extract_image_metadata(im)
+  assert meta.xmp is None
+  assert meta.app13_segments is None
+  assert meta.exif is None
+  assert meta.icc_profile is None
+
+  rgb_icc = b"\x00" * 16 + b"RGB " + b"\x00" * 16
+  im.info["icc_profile"] = rgb_icc
+  assert extract_image_metadata(im).icc_profile == rgb_icc

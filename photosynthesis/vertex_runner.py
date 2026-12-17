@@ -47,6 +47,7 @@ from photosynthesis.models import utc_now_iso
 from photosynthesis.prober import download_pil_rgb
 from photosynthesis.prober import fit_to_target
 from photosynthesis.prober import make_http_session
+from photosynthesis.prober import resize_image_bytes_to_jpeg
 from photosynthesis.prompts import build_additional_prompt
 from photosynthesis.prompts import build_lifestyle_prompt
 from photosynthesis.prompts import CATEGORY_PROMPT_PROFILES
@@ -292,7 +293,7 @@ def compute_catalog_gaps(
   }
 
 
-def call_gemini_image_online(
+def _call_gemini_image_online_raw(
     vertex_client: Any,
     model_name: str,
     src_im: Image.Image,
@@ -301,8 +302,8 @@ def call_gemini_image_online(
     target_h: int,
     pacer: RatePacer | None = None,
     max_retries: int = 5,
-) -> tuple[Image.Image, int, int, float]:
-  """Calls Gemini Platform online image generation for visual pilot QA."""
+) -> tuple[bytes, int, int, float]:
+  """Calls Gemini Platform online image generation and returns raw bytes."""
   buf = io.BytesIO()
   src_im.convert("RGB").save(buf, format="PNG")
   aspect = closest_aspect_ratio(target_w, target_h)
@@ -343,7 +344,6 @@ def call_gemini_image_online(
         )
         raise RuntimeError(f"Model returned no image (finish_reason={reason})")
 
-      out_im = Image.open(io.BytesIO(img_bytes)).convert("RGB")
       in_tok, out_tok, usd = compute_usage_cost(
           getattr(resp, "usage_metadata", None),
           model_name,
@@ -351,7 +351,7 @@ def call_gemini_image_online(
           target_h,
           is_batch=False,
       )
-      return out_im, in_tok, out_tok, usd
+      return bytes(img_bytes), in_tok, out_tok, usd
     except Exception as exc:
       last_err = exc
       err_s = str(exc)
@@ -371,6 +371,32 @@ def call_gemini_image_online(
       time.sleep(min(45.0, (2**attempt) + random.random()))
 
   raise last_err or RuntimeError("Online image generation failed.")
+
+
+def call_gemini_image_online(
+    vertex_client: Any,
+    model_name: str,
+    src_im: Image.Image,
+    prompt: str,
+    target_w: int,
+    target_h: int,
+    pacer: RatePacer | None = None,
+    max_retries: int = 5,
+) -> tuple[Image.Image, int, int, float]:
+  """Calls Gemini Platform online image generation for visual pilot QA."""
+  img_bytes, in_tok, out_tok, usd = _call_gemini_image_online_raw(
+      vertex_client,
+      model_name,
+      src_im,
+      prompt,
+      target_w,
+      target_h,
+      pacer=pacer,
+      max_retries=max_retries,
+  )
+  with Image.open(io.BytesIO(img_bytes)) as opened_im:
+    out_im = opened_im.convert("RGB")
+  return out_im, in_tok, out_tok, usd
 
 
 def _encode_jpeg_bytes(im: Image.Image, quality: int = 92) -> bytes:
@@ -570,10 +596,12 @@ def run_upscale_pilot(
         t0 = time.perf_counter()
         if model_name == MODEL_LANCZOS:
           final_im = fit_to_target(src_im, target_w, target_h, fit_mode)
+          out_dims = final_im.size
+          jpeg_bytes = _encode_jpeg_bytes(final_im, quality=92)
           in_tok, out_tok, usd = 0, 0, 0.0
           api_sec = time.perf_counter() - t0
         else:
-          raw_im, in_tok, out_tok, usd = call_gemini_image_online(
+          raw_bytes, in_tok, out_tok, usd = _call_gemini_image_online_raw(
               vertex_client,
               model_name,
               src_im,
@@ -583,9 +611,10 @@ def run_upscale_pilot(
               pacer=pacer,
           )
           api_sec = pacer.last_api_s or (time.perf_counter() - t0)
-          final_im = fit_to_target(raw_im, target_w, target_h, fit_mode)
+          jpeg_bytes, out_dims = resize_image_bytes_to_jpeg(
+              raw_bytes, target_w, target_h, fit_mode=fit_mode, quality=92
+          )
 
-        jpeg_bytes = _encode_jpeg_bytes(final_im, quality=92)
         pilot_rel = f"step4_upscale/{sid}_{model_name}.jpg"
         store.save_pilot_jpeg(jpeg_bytes, pilot_rel)
         final_rel = f"main_upscaled/{sid}_{target_w}x{target_h}.jpg"
@@ -620,7 +649,7 @@ def run_upscale_pilot(
             "model": model_name,
             "status": "ok",
             "src_dims": [src_im.width, src_im.height],
-            "out_dims": [final_im.width, final_im.height],
+            "out_dims": [out_dims[0], out_dims[1]],
             "api_sec": round(api_sec, 2),
             "in_tokens": in_tok,
             "out_tokens": out_tok,
@@ -911,7 +940,7 @@ def run_generation_pilot(
 
         try:
           t0 = time.perf_counter()
-          raw_im, in_tok, out_tok, usd = call_gemini_image_online(
+          raw_bytes, in_tok, out_tok, usd = _call_gemini_image_online_raw(
               vertex_client,
               model_name,
               src_im,
@@ -921,8 +950,9 @@ def run_generation_pilot(
               pacer=pacer,
           )
           api_sec = pacer.last_api_s or (time.perf_counter() - t0)
-          final_im = fit_to_target(raw_im, target_w, target_h, fit_mode)
-          jpeg_bytes = _encode_jpeg_bytes(final_im, quality=92)
+          jpeg_bytes, out_dims = resize_image_bytes_to_jpeg(
+              raw_bytes, target_w, target_h, fit_mode=fit_mode, quality=92
+          )
           pilot_rel = (
               f"step5_generate/{sid}_{model_name}_"
               f"{planned_asset.asset_kind}.jpg"
@@ -956,7 +986,7 @@ def run_generation_pilot(
           sku_entry["assets"].append({
               "asset_type": planned_asset.asset_kind,
               "status": "ok",
-              "out_dims": [final_im.width, final_im.height],
+              "out_dims": [out_dims[0], out_dims[1]],
               "api_sec": round(api_sec, 2),
               "in_tokens": in_tok,
               "out_tokens": out_tok,

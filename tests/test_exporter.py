@@ -38,13 +38,50 @@ from photosynthesis.models import parse_iso_utc
 from photosynthesis.models import short_sha
 from photosynthesis.models import to_iso_utc
 from PIL import Image
+from PIL import IptcImagePlugin
+from PIL import PngImagePlugin
 import pytest
 from tests.test_vertex_runner import FakeBucket
 
 
-def _make_b64_png(width: int = 800, height: int = 600) -> str:
+_TEST_GEMINI_XMP = (
+    b'<x:xmpmeta xmlns:x="adobe:ns:meta/">'
+    b'<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">'
+    b"<rdf:Description "
+    b'xmlns:Iptc4xmpExt="http://iptc.org/std/Iptc4xmpExt/2008-02-29/" '
+    b'xmlns:photoshop="http://ns.adobe.com/photoshop/1.0/" '
+    b"Iptc4xmpExt:DigitalSourceType="
+    b'"http://cv.iptc.org/newscodes/digitalsourcetype/trainedAlgorithmicMedia" '
+    b'photoshop:Credit="Made with Google AI"/>'
+    b"</rdf:RDF></x:xmpmeta>"
+)
+
+
+def _make_b64_png(
+    width: int = 800, height: int = 600, *, include_gemini_iptc: bool = False
+) -> str:
+  """Returns a base64-encoded PNG test fixture with optional Gemini IPTC/XMP."""
   buf = io.BytesIO()
-  Image.new("RGB", (width, height), (220, 120, 40)).save(buf, format="PNG")
+  pnginfo = None
+  if include_gemini_iptc:
+    pnginfo = PngImagePlugin.PngInfo()
+    pnginfo.add_itxt("XML:com.adobe.xmp", _TEST_GEMINI_XMP.decode("utf-8"))
+    credit = b"Made with Google AI"
+    iptc_iim = b"\x1c\x02\x6e" + len(credit).to_bytes(2, "big") + credit
+    bim = (
+        b"8BIM\x04\x04\x00\x00"
+        + len(iptc_iim).to_bytes(4, "big")
+        + iptc_iim
+        + b"\x00"
+    )
+    pnginfo.add_text(
+        "Raw profile type iptc",
+        f"\nIPTC profile\n{len(bim):8d}\n{bim.hex()}\n",
+        zip=True,
+    )
+  Image.new("RGB", (width, height), (220, 120, 40)).save(
+      buf, format="PNG", pnginfo=pnginfo
+  )
   return base64.b64encode(buf.getvalue()).decode("ascii")
 
 
@@ -133,7 +170,7 @@ def test_poll_unpack_zip_chunking_and_csv_sanitization():
       },
   )
 
-  b64_img = _make_b64_png(900, 600)
+  b64_img = _make_b64_png(900, 600, include_gemini_iptc=True)
   out_rel = "jobs/step5_generate_t1/output_shard_001/predictions.jsonl"
   pred_lines = [
       json.dumps({
@@ -225,7 +262,8 @@ def test_poll_unpack_zip_chunking_and_csv_sanitization():
   assert poll_res["code"] == "ready"
   assert poll_res["newly_unpacked"] == 2
 
-  # Verify unpacked JPEG is exact 1500x1500 padded output.
+  # Verify unpacked JPEG is exact 1500x1500 padded output and preserves Gemini
+  # IPTC/XMP provenance metadata.
   unpacked_img = Image.open(
       io.BytesIO(
           store.read_bytes(
@@ -234,6 +272,10 @@ def test_poll_unpack_zip_chunking_and_csv_sanitization():
       )
   )
   assert unpacked_img.size == (1500, 1500)
+  assert unpacked_img.info.get("xmp") == _TEST_GEMINI_XMP
+  assert IptcImagePlugin.getiptcinfo(unpacked_img) == {
+      (2, 110): b"Made with Google AI"
+  }
 
   # Chunk size 1 forces 2 ZIP shards to test multi-part packaging.
   items = [

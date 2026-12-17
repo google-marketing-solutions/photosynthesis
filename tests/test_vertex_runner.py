@@ -35,7 +35,22 @@ from photosynthesis.vertex_runner import run_generation_pilot
 from photosynthesis.vertex_runner import run_lanczos_batch
 from photosynthesis.vertex_runner import run_upscale_pilot
 from PIL import Image
+from PIL import IptcImagePlugin
+from PIL import PngImagePlugin
 import pytest
+
+
+_FAKE_GEMINI_XMP = (
+    b'<x:xmpmeta xmlns:x="adobe:ns:meta/">'
+    b'<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">'
+    b"<rdf:Description "
+    b'xmlns:Iptc4xmpExt="http://iptc.org/std/Iptc4xmpExt/2008-02-29/" '
+    b'xmlns:photoshop="http://ns.adobe.com/photoshop/1.0/" '
+    b"Iptc4xmpExt:DigitalSourceType="
+    b'"http://cv.iptc.org/newscodes/digitalsourcetype/trainedAlgorithmicMedia" '
+    b'photoshop:Credit="Made with Google AI"/>'
+    b"</rdf:RDF></x:xmpmeta>"
+)
 
 
 class FakeBlob:
@@ -98,10 +113,28 @@ class FakeVertexClient:
     self.batches = SimpleNamespace(create=self._create_batch)
 
   def _generate_content(self, model: str, contents, config=None):
+    """Returns a fake Gemini PNG response containing IPTC/XMP metadata."""
     del contents, config
     self.online_models_called.append(model)
+    pnginfo = PngImagePlugin.PngInfo()
+    pnginfo.add_itxt("XML:com.adobe.xmp", _FAKE_GEMINI_XMP.decode("utf-8"))
+    credit = b"Made with Google AI"
+    iptc_iim = b"\x1c\x02\x6e" + len(credit).to_bytes(2, "big") + credit
+    bim = (
+        b"8BIM\x04\x04\x00\x00"
+        + len(iptc_iim).to_bytes(4, "big")
+        + iptc_iim
+        + b"\x00"
+    )
+    pnginfo.add_text(
+        "Raw profile type iptc",
+        f"\nIPTC profile\n{len(bim):8d}\n{bim.hex()}\n",
+        zip=True,
+    )
     buf = io.BytesIO()
-    Image.new("RGB", (512, 512), (240, 240, 240)).save(buf, format="PNG")
+    Image.new("RGB", (512, 512), (240, 240, 240)).save(
+        buf, format="PNG", pnginfo=pnginfo
+    )
     part = SimpleNamespace(
         inline_data=SimpleNamespace(data=buf.getvalue(), mime_type="image/png")
     )
@@ -259,6 +292,17 @@ def test_pilot_reuse_and_retry_failed_only_preserves_ok_tasks(monkeypatch):
       check_dns=False,
   )
   assert pilot_res["ok_count"] == 1
+  # Verify pilot resized JPEG retains Gemini IPTC/XMP provenance tags.
+  with Image.open(
+      io.BytesIO(
+          store.read_bytes("final_images/main_upscaled/SKU1_1500x1500.jpg")
+      )
+  ) as pilot_out_im:
+    assert pilot_out_im.size == (1500, 1500)
+    assert pilot_out_im.info.get("xmp") == _FAKE_GEMINI_XMP
+    assert IptcImagePlugin.getiptcinfo(pilot_out_im) == {
+        (2, 110): b"Made with Google AI"
+    }
 
   # Batch submission reuses SKU1 and only submits SKU2 + SKU3.
   specs = build_upscale_task_specs(items, 1500, 1500)
@@ -473,6 +517,19 @@ def test_pilot_generate_precomputes_tasks_and_persists_incrementally(
       "Generating 2/3: SKU SKU20 — Additional studio 1" in str(e["message"])
       for e in events
   )
+  # Verify generated lifestyle JPEG retains Gemini IPTC/XMP metadata.
+  with Image.open(
+      io.BytesIO(
+          store.read_bytes(
+              "final_images/lifestyle/SKU20_lifestyle_1500x1500.jpg"
+          )
+      )
+  ) as gen_out_im:
+    assert gen_out_im.size == (1500, 1500)
+    assert gen_out_im.info.get("xmp") == _FAKE_GEMINI_XMP
+    assert IptcImagePlugin.getiptcinfo(gen_out_im) == {
+        (2, 110): b"Made with Google AI"
+    }
 
 
 def test_vertex_batch_and_lanczos_emit_progress_phases(monkeypatch):
