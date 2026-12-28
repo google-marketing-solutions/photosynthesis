@@ -46,20 +46,46 @@ class _CountingBlob(FakeBlob):
       name: str,
       downloads: list[str],
       uploads: list[str],
+      generations: dict[str, int] | None = None,
+      next_generation: list[int] | None = None,
   ):
-    super().__init__(store_dict, name)
+    super().__init__(
+        store_dict,
+        name,
+        generations=generations,
+        next_generation=next_generation,
+    )
     self._downloads = downloads
     self._uploads = uploads
 
   def upload_from_string(
-      self, data: str | bytes, content_type: str = ""
+      self,
+      data: str | bytes,
+      content_type: str = "",
+      if_generation_match: int | None = None,
   ) -> None:
     self._uploads.append(self.name)
-    super().upload_from_string(data, content_type=content_type)
+    super().upload_from_string(
+        data,
+        content_type=content_type,
+        if_generation_match=if_generation_match,
+    )
 
-  def download_as_bytes(self) -> bytes:
+  def download_as_bytes(self, if_generation_match: int | None = None) -> bytes:
     self._downloads.append(self.name)
-    return super().download_as_bytes()
+    return super().download_as_bytes(if_generation_match=if_generation_match)
+
+  def download_as_text(
+      self,
+      encoding: str = "utf-8",
+      if_generation_match: int | None = None,
+  ) -> str:
+    # Keep text/JSON metadata reads separate from binary image download counts.
+    return (
+        super()
+        .download_as_bytes(if_generation_match=if_generation_match)
+        .decode(encoding)
+    )
 
 
 class _CountingBucket(FakeBucket):
@@ -71,7 +97,14 @@ class _CountingBucket(FakeBucket):
     self.uploads: list[str] = []
 
   def blob(self, key: str) -> _CountingBlob:
-    return _CountingBlob(self.objects, key, self.downloads, self.uploads)
+    return _CountingBlob(
+        self.objects,
+        key,
+        self.downloads,
+        self.uploads,
+        generations=self.generations,
+        next_generation=self._next_generation,
+    )
 
 
 def _make_png_bytes(
