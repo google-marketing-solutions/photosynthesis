@@ -25,6 +25,7 @@ import time
 from typing import Any
 from typing import Protocol
 
+from google.api_core import exceptions as api_exceptions
 import google.auth
 from google.auth.transport import requests as auth_requests
 from google.cloud import storage
@@ -217,6 +218,70 @@ class GcsRunStore:
         json.dumps(payload, indent=2), content_type="application/json"
     )
     return f"gs://{self.bucket_name}/{key}"
+
+  def read_json_with_generation(
+      self, rel_path: str, default: Any = None
+  ) -> tuple[Any, int | None]:
+    """Reads a JSON object and its GCS generation, or (default, None).
+
+    Uses a single media download so the returned payload and generation come
+    from the same object revision without a separate existence check.
+
+    Args:
+      rel_path: Relative object path under this store's prefix.
+      default: Value returned alongside None when the object does not exist.
+
+    Returns:
+      A `(payload, generation)` tuple where `generation` is the integer GCS
+      object generation, or `(default, None)` if the object is missing. If the
+      object exists but generation metadata is unavailable, returns
+      `(payload, None)`.
+    """
+    key = self.blob_path(rel_path)
+    blob = self.bucket.blob(key)
+    try:
+      text = blob.download_as_text(encoding="utf-8")
+    except api_exceptions.NotFound:
+      return default, None
+    generation = blob.generation
+    if generation is None:
+      try:
+        blob.reload()
+        generation = blob.generation
+        if generation is None:
+          return json.loads(text), None
+        text = self.bucket.blob(key).download_as_text(
+            encoding="utf-8", if_generation_match=int(generation)
+        )
+      except api_exceptions.NotFound:
+        return default, None
+    return json.loads(text), int(generation)
+
+  def write_json_if_generation_match(
+      self, rel_path: str, payload: Any, generation: int
+  ) -> bool:
+    """Writes pretty JSON to GCS only if the object's generation matches.
+
+    Args:
+      rel_path: Relative object path under this store's prefix.
+      payload: JSON-serializable object to persist.
+      generation: Expected GCS object generation (0 requires object absence).
+
+    Returns:
+      True if the conditional write succeeded, or False if GCS rejected the
+      precondition because another writer updated or deleted the object
+      (HTTP 412 PreconditionFailed).
+    """
+    key = self.blob_path(rel_path)
+    try:
+      self.bucket.blob(key).upload_from_string(
+          json.dumps(payload, indent=2),
+          content_type="application/json",
+          if_generation_match=generation,
+      )
+    except api_exceptions.PreconditionFailed:
+      return False
+    return True
 
   def read_jsonl(self, rel_path: str) -> list[dict[str, Any]]:
     """Reads all non-empty JSONL lines from a GCS object."""
@@ -552,14 +617,9 @@ def _is_retryable_gcs_error(exc: Exception) -> bool:
     return True
   if type(exc).__name__ in ("TooManyRequests", "ServiceUnavailable"):
     return True
-  try:
-    from google.api_core import exceptions as gcp_exc
-
-    return isinstance(
-        exc, (gcp_exc.TooManyRequests, gcp_exc.ServiceUnavailable)
-    )
-  except ImportError:
-    return False
+  return isinstance(
+      exc, (api_exceptions.TooManyRequests, api_exceptions.ServiceUnavailable)
+  )
 
 
 class CancellableTimer(Protocol):

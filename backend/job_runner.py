@@ -14,6 +14,8 @@
 """Execution engine shared by FastAPI BFF and Cloud Run Job workers."""
 
 from collections.abc import Callable
+from collections.abc import Mapping
+from collections.abc import Sequence
 import json
 import logging
 import os
@@ -48,17 +50,30 @@ from photosynthesis.vertex_runner import run_upscale_pilot
 logger = logging.getLogger(__name__)
 
 DEFAULT_PROGRESS_THROTTLE_SEC = 1.2
+_GLOBAL_WORKER_STATUS_PATH = "state/worker_status.json"
+_DISPATCH_ERROR_MAX_LEN = 300
+_DEFAULT_STATUS_PHASES = types.MappingProxyType({
+    "completed": "completed",
+    "failed": "failed",
+})
 BATCH_STEP_STATUS_PATHS = types.MappingProxyType({
     "submit_upscale": "state/batch_status_upscale.json",
     "submit_generate": "state/batch_status_generate.json",
 })
 
 
-def _write_worker_status(
-    store: GcsRunStore,
+def _status_paths_for_action(action: str) -> tuple[str, ...]:
+  """Returns the GCS status object paths persisted for an action."""
+  step_path = BATCH_STEP_STATUS_PATHS.get(action)
+  if step_path:
+    return (_GLOBAL_WORKER_STATUS_PATH, step_path)
+  return (_GLOBAL_WORKER_STATUS_PATH,)
+
+
+def _build_worker_status_payload(
     action: str,
     status: str,
-    detail: dict[str, Any] | None = None,
+    detail: Mapping[str, Any] | None = None,
     error: str = "",
     *,
     phase: str | None = None,
@@ -66,18 +81,15 @@ def _write_worker_status(
     current: int = 0,
     total: int = 0,
     percent: int | None = None,
-    current_item: dict[str, Any] | None = None,
+    current_item: Mapping[str, Any] | None = None,
     started_at: str | None = None,
     console_url: str = "",
-    batch_console_urls: list[dict[str, Any]] | None = None,
+    batch_console_urls: Sequence[Mapping[str, Any]] | None = None,
 ) -> dict[str, Any]:
+  """Builds a normalized worker status payload for GCS persistence."""
   now_iso = utc_now_iso()
-  resolved_phase = phase or (
-      "completed"
-      if status == "completed"
-      else ("failed" if status == "failed" else "starting")
-  )
-  payload = {
+  resolved_phase = phase or _DEFAULT_STATUS_PHASES.get(status, "starting")
+  return {
       "action": action,
       "job_type": action,
       "step": action,
@@ -87,19 +99,123 @@ def _write_worker_status(
       "current": int(current),
       "total": int(total),
       "percent": percent,
-      "current_item": current_item,
+      "current_item": dict(current_item) if current_item is not None else None,
       "console_url": console_url,
-      "batch_console_urls": list(batch_console_urls or []),
+      "batch_console_urls": [dict(entry) for entry in batch_console_urls or ()],
       "started_at": started_at or now_iso,
       "updated_at": now_iso,
-      "detail": detail or {},
+      "detail": dict(detail) if detail else {},
       "error": error,
   }
-  store.write_json("state/worker_status.json", payload)
-  step_path = BATCH_STEP_STATUS_PATHS.get(action)
-  if step_path:
-    store.write_json(step_path, payload)
+
+
+def _write_worker_status(
+    store: GcsRunStore,
+    action: str,
+    status: str,
+    detail: Mapping[str, Any] | None = None,
+    error: str = "",
+    *,
+    phase: str | None = None,
+    message: str = "",
+    current: int = 0,
+    total: int = 0,
+    percent: int | None = None,
+    current_item: Mapping[str, Any] | None = None,
+    started_at: str | None = None,
+    console_url: str = "",
+    batch_console_urls: Sequence[Mapping[str, Any]] | None = None,
+) -> dict[str, Any]:
+  """Writes normalized worker status JSON to global and per-step GCS paths."""
+  payload = _build_worker_status_payload(
+      action,
+      status,
+      detail=detail,
+      error=error,
+      phase=phase,
+      message=message,
+      current=current,
+      total=total,
+      percent=percent,
+      current_item=current_item,
+      started_at=started_at,
+      console_url=console_url,
+      batch_console_urls=batch_console_urls,
+  )
+  for status_path in _status_paths_for_action(action):
+    store.write_json(status_path, payload)
   return payload
+
+
+def _rollback_queued_cloud_run_status(
+    store: GcsRunStore,
+    *,
+    action: str,
+    started_at: str,
+    job_resource: str,
+    console_url: str,
+    error: str,
+) -> None:
+  """Transitions still-queued status files for a failed dispatch to failed.
+
+  Inspects each target status file independently and performs a
+  generation-checked conditional write (`if_generation_match`) so a concurrent
+  sibling step, retry, or fast worker that updates the object before or during
+  rollback is never overwritten. Secondary GCS errors are logged as warnings
+  and suppressed so they never mask the original dispatch exception.
+
+  Args:
+    store: Backing GCS run store.
+    action: Pipeline action identifier whose dispatch failed.
+    started_at: ISO-8601 UTC timestamp recorded in the pre-RPC queued write.
+    job_resource: Full Cloud Run Job resource path attempted for dispatch.
+    console_url: Fallback Cloud Run Job console deep link.
+    error: Dispatch failure message, truncated to 300 characters.
+  """
+  failed_payload = _build_worker_status_payload(
+      action,
+      "failed",
+      detail={
+          "mode": "cloud_run_job",
+          "job": job_resource,
+          "execution": "",
+      },
+      error=error[:_DISPATCH_ERROR_MAX_LEN],
+      phase="failed",
+      message="Failed to dispatch Cloud Run Job.",
+      started_at=started_at,
+      console_url=console_url,
+  )
+  for status_path in _status_paths_for_action(action):
+    try:
+      current_state, generation = store.read_json_with_generation(
+          status_path, default={}
+      )
+      if not isinstance(current_state, dict) or generation is None:
+        continue
+      if (
+          current_state.get("step") == action
+          and current_state.get("status") == "queued"
+          and current_state.get("started_at") == started_at
+      ):
+        if not store.write_json_if_generation_match(
+            status_path, failed_payload, generation=generation
+        ):
+          logger.info(
+              "Skipped queued Cloud Run status rollback at %s for '%s'"
+              " because status was updated concurrently.",
+              status_path,
+              action,
+          )
+    except Exception:
+      # Secondary GCS errors must not mask the original dispatch failure or
+      # prevent rolling back the remaining status file.
+      logger.warning(
+          "Failed to roll back queued Cloud Run status at %s for '%s'",
+          status_path,
+          action,
+          exc_info=True,
+      )
 
 
 class ProgressReporter:
@@ -991,7 +1107,20 @@ class JobDispatcher:
         started_at=started_at,
         console_url=fallback_console_url,
     )
-    operation = client.run_job(request=req)
+    try:
+      operation = client.run_job(request=req)
+    except Exception as exc:
+      # Roll back any still-queued status files before propagating the dispatch
+      # failure (which may be a Cloud Run API, transport, or auth exception).
+      _rollback_queued_cloud_run_status(
+          store,
+          action=action,
+          started_at=started_at,
+          job_resource=job_resource,
+          console_url=fallback_console_url,
+          error=str(exc) or type(exc).__name__,
+      )
+      raise
     exec_name = getattr(getattr(operation, "metadata", None), "name", "")
     console_url = (
         build_cloud_run_console_url(

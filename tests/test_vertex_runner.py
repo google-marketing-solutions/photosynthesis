@@ -17,6 +17,7 @@ import io
 import json
 from types import SimpleNamespace
 
+from google.api_core import exceptions as api_exceptions
 from photosynthesis.gcs_store import GcsRunStore
 from photosynthesis.gcs_store import parse_gcs_uri
 from photosynthesis.gcs_store import validate_rel_path
@@ -56,26 +57,79 @@ _FAKE_GEMINI_XMP = (
 class FakeBlob:
   """In-memory stand-in for google.cloud.storage.Blob."""
 
-  def __init__(self, store_dict: dict[str, bytes], name: str):
+  def __init__(
+      self,
+      store_dict: dict[str, bytes],
+      name: str,
+      generations: dict[str, int] | None = None,
+      next_generation: list[int] | None = None,
+  ):
     self._store = store_dict
     self.name = name
+    self._generations = generations if generations is not None else {}
+    self._next_generation = (
+        next_generation if next_generation is not None else [1]
+    )
+    self.generation: int | None = None
 
   def exists(self) -> bool:
     return self.name in self._store
 
+  def _current_generation(self) -> int:
+    if self.name not in self._store:
+      return 0
+    return self._generations.get(self.name, 1)
+
+  def reload(self) -> None:
+    """Refreshes cached generation metadata from the in-memory store."""
+    if self.name not in self._store:
+      raise api_exceptions.NotFound(f"No such object: {self.name}")
+    self.generation = self._current_generation()
+
   def upload_from_string(
-      self, data: str | bytes, content_type: str = ""
+      self,
+      data: str | bytes,
+      content_type: str = "",
+      if_generation_match: int | None = None,
   ) -> None:
+    """Writes bytes to the in-memory store with optional CAS generation check."""
     del content_type
+    current_gen = self._current_generation()
+    if if_generation_match is not None and current_gen != if_generation_match:
+      raise api_exceptions.PreconditionFailed(
+          f"Generation mismatch for {self.name}: expected"
+          f" {if_generation_match}, actual {current_gen}"
+      )
     self._store[self.name] = (
         data.encode("utf-8") if isinstance(data, str) else bytes(data)
     )
+    new_gen = max(self._next_generation[0], current_gen + 1)
+    self._next_generation[0] = new_gen + 1
+    self._generations[self.name] = new_gen
+    self.generation = new_gen
 
-  def download_as_bytes(self) -> bytes:
+  def download_as_bytes(self, if_generation_match: int | None = None) -> bytes:
+    """Reads bytes and populates cached generation metadata."""
+    if self.name not in self._store:
+      raise api_exceptions.NotFound(f"No such object: {self.name}")
+    current_gen = self._current_generation()
+    if if_generation_match is not None and current_gen != if_generation_match:
+      raise api_exceptions.PreconditionFailed(
+          f"Generation mismatch for {self.name}: expected"
+          f" {if_generation_match}, actual {current_gen}"
+      )
+    self.generation = current_gen
     return self._store[self.name]
 
-  def download_as_text(self, encoding: str = "utf-8") -> str:
-    return self._store[self.name].decode(encoding)
+  def download_as_text(
+      self,
+      encoding: str = "utf-8",
+      if_generation_match: int | None = None,
+  ) -> str:
+    """Reads UTF-8 text and populates cached generation metadata."""
+    return self.download_as_bytes(
+        if_generation_match=if_generation_match
+    ).decode(encoding)
 
 
 class FakeBucket:
@@ -84,14 +138,26 @@ class FakeBucket:
   def __init__(self, name: str = "test-bucket"):
     self.name = name
     self.objects: dict[str, bytes] = {}
+    self.generations: dict[str, int] = {}
+    self._next_generation: list[int] = [1]
     self.iam_bindings: list[dict[str, object]] = []
 
   def blob(self, key: str) -> FakeBlob:
-    return FakeBlob(self.objects, key)
+    return FakeBlob(
+        self.objects,
+        key,
+        generations=self.generations,
+        next_generation=self._next_generation,
+    )
 
   def list_blobs(self, prefix: str = "") -> list[FakeBlob]:
     return [
-        FakeBlob(self.objects, k)
+        FakeBlob(
+            self.objects,
+            k,
+            generations=self.generations,
+            next_generation=self._next_generation,
+        )
         for k in sorted(self.objects)
         if k.startswith(prefix)
     ]
@@ -169,6 +235,120 @@ def test_parse_gcs_uri_and_path_traversal_guard():
     validate_rel_path("../etc/passwd")
   with pytest.raises(ValueError):
     validate_rel_path("/abs/path.json")
+
+
+def test_gcs_run_store_generation_checked_json_write_and_conflict(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+  """Verifies generation-checked JSON reads, CAS writes, and 412 conflicts."""
+  bucket = FakeBucket("stage-bkt")
+  store = GcsRunStore(bucket=bucket, prefix="runs/r-cas")
+
+  missing_payload, missing_gen = store.read_json_with_generation(
+      "state/worker_status.json", default={}
+  )
+  assert isinstance(missing_payload, dict)
+  assert not missing_payload
+  assert missing_gen is None
+
+  store.write_json("state/worker_status.json", {"status": "queued"})
+  payload, gen1 = store.read_json_with_generation("state/worker_status.json")
+  assert payload == {"status": "queued"}
+  assert isinstance(gen1, int)
+
+  recorded_match_args: list[int | None] = []
+  orig_blob = bucket.blob
+
+  def _recording_blob(key: str) -> FakeBlob:
+    blob = orig_blob(key)
+    orig_upload = blob.upload_from_string
+
+    def _spy_upload(
+        data: str | bytes,
+        content_type: str = "",
+        if_generation_match: int | None = None,
+    ) -> None:
+      recorded_match_args.append(if_generation_match)
+      orig_upload(
+          data,
+          content_type=content_type,
+          if_generation_match=if_generation_match,
+      )
+
+    monkeypatch.setattr(blob, "upload_from_string", _spy_upload)
+    return blob
+
+  monkeypatch.setattr(bucket, "blob", _recording_blob)
+
+  assert store.write_json_if_generation_match(
+      "state/worker_status.json",
+      {"status": "running"},
+      generation=gen1,
+  )
+  assert recorded_match_args == [gen1]
+
+  updated_payload, gen2 = store.read_json_with_generation(
+      "state/worker_status.json"
+  )
+  assert updated_payload == {"status": "running"}
+  assert isinstance(gen2, int)
+  assert gen2 > gen1
+
+  assert not store.write_json_if_generation_match(
+      "state/worker_status.json",
+      {"status": "failed"},
+      generation=gen1,
+  )
+  assert recorded_match_args == [gen1, gen1]
+  assert store.read_json("state/worker_status.json") == {"status": "running"}
+
+
+def test_gcs_run_store_read_json_with_generation_reloads_when_header_missing() -> (
+    None
+):
+  """Verifies read_json_with_generation reloads and re-reads if header absent."""
+
+  class _HeaderlessDownloadBlob:
+    """Fake blob whose download leaves generation None until reload()."""
+
+    def __init__(self, body: str, generation: int):
+      self._body = body
+      self._server_generation = generation
+      self.generation: int | None = None
+      self.reload_calls = 0
+      self.download_match_args: list[int | None] = []
+
+    def reload(self) -> None:
+      """Populates blob.generation from server state."""
+      self.reload_calls += 1
+      self.generation = self._server_generation
+
+    def download_as_text(
+        self,
+        encoding: str = "utf-8",
+        if_generation_match: int | None = None,
+    ) -> str:
+      """Returns the body while enforcing optional generation preconditions."""
+      del encoding
+      self.download_match_args.append(if_generation_match)
+      if (
+          if_generation_match is not None
+          and if_generation_match != self._server_generation
+      ):
+        raise api_exceptions.PreconditionFailed("generation mismatch")
+      return self._body
+
+  shared_blob = _HeaderlessDownloadBlob('{"status": "queued"}', generation=42)
+  bucket = SimpleNamespace(name="stage-bkt", blob=lambda key: shared_blob)
+  store = GcsRunStore(bucket=bucket, prefix="runs/r-reload")
+
+  payload, generation = store.read_json_with_generation(
+      "state/worker_status.json"
+  )
+  assert payload == {"status": "queued"}
+  assert generation == 42
+  assert shared_blob.reload_calls == 1
+  assert shared_blob.download_match_args == [None, 42]
 
 
 def test_vertex_service_agent_iam_check():

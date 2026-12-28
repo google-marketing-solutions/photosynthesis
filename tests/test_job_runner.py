@@ -14,6 +14,7 @@
 """Unit tests for ProgressReporter throttling, retries, and dispatch races."""
 
 from collections.abc import Callable
+import logging
 import sys
 import types
 from typing import Any
@@ -306,6 +307,420 @@ def test_cloud_run_dispatch_writes_queued_before_run_job_and_no_clobber(
   # "queued".
   final_step = store.read_json("state/batch_status_upscale.json")
   assert final_step["status"] == "completed"
+
+
+def _install_fake_run_v2(
+    monkeypatch: pytest.MonkeyPatch,
+    run_job_fn: Callable[[Any], Any],
+) -> None:
+  """Installs a fake google.cloud.run_v2 module delegating run_job calls."""
+
+  class _FakeRunV2:
+    """Minimal stand-in for google.cloud.run_v2."""
+
+    class EnvVar:
+      """Fake Cloud Run EnvVar container."""
+
+      def __init__(self, name: str, value: str):
+        self.name = name
+        self.value = value
+
+    class RunJobRequest:
+      """Fake Cloud Run RunJobRequest."""
+
+      class Overrides:
+        """Fake RunJobRequest overrides container."""
+
+        class ContainerOverride:
+          """Fake container env override."""
+
+          def __init__(self, env: Any):
+            self.env = env
+
+        def __init__(self, container_overrides: Any):
+          self.container_overrides = container_overrides
+
+      def __init__(self, name: str, overrides: Any):
+        self.name = name
+        self.overrides = overrides
+
+    class JobsClient:
+      """Fake Cloud Run JobsClient."""
+
+      def run_job(self, request: Any) -> Any:
+        return run_job_fn(request)
+
+  if "google.cloud" not in sys.modules:
+    monkeypatch.setitem(
+        sys.modules, "google.cloud", types.ModuleType("google.cloud")
+    )
+  monkeypatch.setitem(sys.modules, "google.cloud.run_v2", _FakeRunV2)
+  monkeypatch.setattr(
+      sys.modules["google.cloud"], "run_v2", _FakeRunV2, raising=False
+  )
+
+
+@pytest.mark.parametrize(
+    ("action", "expected_paths", "absent_paths"),
+    [
+        (
+            "probe",
+            ("state/worker_status.json",),
+            (
+                "state/batch_status_upscale.json",
+                "state/batch_status_generate.json",
+            ),
+        ),
+        (
+            "submit_upscale",
+            ("state/worker_status.json", "state/batch_status_upscale.json"),
+            ("state/batch_status_generate.json",),
+        ),
+    ],
+)
+def test_cloud_run_dispatch_exception_rolls_back_queued_status(
+    monkeypatch: pytest.MonkeyPatch,
+    action: str,
+    expected_paths: tuple[str, ...],
+    absent_paths: tuple[str, ...],
+) -> None:
+  """Verifies dispatch failures roll back matching queued files to failed."""
+  bucket = FakeBucket("test-stage-bucket")
+  store = GcsRunStore(bucket=bucket, prefix="photosynthesis/runs/run-crj-fail")
+  pre_started_at: dict[str, str] = {}
+  long_error = f"Cloud Run dispatch failed: {'x' * 350}"
+
+  def _failing_run_job(request: Any) -> Any:
+    del request
+    for path in expected_paths:
+      pre = store.read_json(path)
+      assert pre is not None
+      assert pre["status"] == "queued"
+      pre_started_at[path] = str(pre["started_at"])
+    raise RuntimeError(long_error)
+
+  _install_fake_run_v2(monkeypatch, _failing_run_job)
+  dispatcher = JobDispatcher(
+      project="test-proj",
+      region="us-central1",
+      cloud_run_job_name="photosynthesis-worker",
+      enable_cloud_run_jobs=True,
+  )
+
+  with pytest.raises(RuntimeError, match="Cloud Run dispatch failed:"):
+    dispatcher.dispatch(
+        action=action,
+        run_id="run-crj-fail",
+        store=store,
+        payload={},
+        sync=False,
+    )
+
+  expected_console_url = (
+      "https://console.cloud.google.com/run/jobs/details/"
+      "us-central1/photosynthesis-worker/executions?project=test-proj"
+  )
+  expected_job = (
+      "projects/test-proj/locations/us-central1/jobs/photosynthesis-worker"
+  )
+  for path in expected_paths:
+    saved = store.read_json(path)
+    assert saved is not None
+    assert saved["action"] == action
+    assert saved["job_type"] == action
+    assert saved["step"] == action
+    assert saved["status"] == "failed"
+    assert saved["phase"] == "failed"
+    assert saved["message"] == "Failed to dispatch Cloud Run Job."
+    assert saved["error"] == long_error[:300]
+    assert len(saved["error"]) == 300
+    assert saved["started_at"] == pre_started_at[path]
+    assert saved["updated_at"]
+    assert saved["console_url"] == expected_console_url
+    assert saved["detail"] == {
+        "mode": "cloud_run_job",
+        "job": expected_job,
+        "execution": "",
+    }
+    assert saved["current"] == 0
+    assert saved["total"] == 0
+    assert saved["percent"] is None
+    assert saved["current_item"] is None
+    assert isinstance(saved["batch_console_urls"], list)
+    assert not saved["batch_console_urls"]
+
+  for absent_path in absent_paths:
+    assert not store.exists(absent_path)
+
+
+@pytest.mark.parametrize("progressed_status", ["running", "completed"])
+def test_cloud_run_dispatch_exception_no_clobber_progressed_worker(
+    monkeypatch: pytest.MonkeyPatch,
+    progressed_status: str,
+) -> None:
+  """Verifies rollback does not overwrite running or completed worker state."""
+  bucket = FakeBucket("test-stage-bucket")
+  store = GcsRunStore(bucket=bucket, prefix="photosynthesis/runs/run-crj-fast")
+  status_paths = (
+      "state/worker_status.json",
+      "state/batch_status_upscale.json",
+  )
+
+  def _timeout_after_worker_progress(request: Any) -> Any:
+    del request
+    pre = store.read_json("state/worker_status.json")
+    assert pre is not None
+    progressed_payload = {
+        "step": "submit_upscale",
+        "status": progressed_status,
+        "phase": progressed_status,
+        "started_at": pre["started_at"],
+        "message": f"Worker already {progressed_status}.",
+    }
+    for path in status_paths:
+      store.write_json(path, progressed_payload)
+    raise TimeoutError("client RPC deadline exceeded")
+
+  _install_fake_run_v2(monkeypatch, _timeout_after_worker_progress)
+  dispatcher = JobDispatcher(
+      project="test-proj",
+      region="us-central1",
+      cloud_run_job_name="photosynthesis-worker",
+      enable_cloud_run_jobs=True,
+  )
+
+  with pytest.raises(TimeoutError, match="client RPC deadline exceeded"):
+    dispatcher.dispatch(
+        action="submit_upscale",
+        run_id="run-crj-fast",
+        store=store,
+        payload={},
+        sync=False,
+    )
+
+  for path in status_paths:
+    saved = store.read_json(path)
+    assert saved is not None
+    assert saved["status"] == progressed_status
+    assert saved["phase"] == progressed_status
+    assert saved["message"] == f"Worker already {progressed_status}."
+
+
+def test_cloud_run_dispatch_rollback_preserves_sibling_global_status(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+  """Verifies failed batch step rollback never clobbers a sibling step."""
+  bucket = FakeBucket("test-stage-bucket")
+  store = GcsRunStore(
+      bucket=bucket, prefix="photosynthesis/runs/run-crj-sibling"
+  )
+  sibling_payload: dict[str, Any] = {}
+  upscale_started_at: list[str] = []
+
+  def _sibling_takes_global_then_fail(request: Any) -> Any:
+    del request
+    pre = store.read_json("state/batch_status_upscale.json")
+    assert pre is not None
+    upscale_started_at.append(str(pre["started_at"]))
+    # Even if started_at collides, step ownership differs on worker_status.json.
+    sibling_payload.update({
+        "action": "submit_generate",
+        "job_type": "submit_generate",
+        "step": "submit_generate",
+        "status": "queued",
+        "phase": "starting",
+        "started_at": pre["started_at"],
+        "message": "Queued Cloud Run Job worker for submit generate...",
+    })
+    store.write_json("state/worker_status.json", sibling_payload)
+    raise RuntimeError("upscale job quota exceeded")
+
+  _install_fake_run_v2(monkeypatch, _sibling_takes_global_then_fail)
+  dispatcher = JobDispatcher(
+      project="test-proj",
+      region="us-central1",
+      cloud_run_job_name="photosynthesis-worker",
+      enable_cloud_run_jobs=True,
+  )
+
+  with pytest.raises(RuntimeError, match="upscale job quota exceeded"):
+    dispatcher.dispatch(
+        action="submit_upscale",
+        run_id="run-crj-sibling",
+        store=store,
+        payload={},
+        sync=False,
+    )
+
+  assert store.read_json("state/worker_status.json") == sibling_payload
+  step_saved = store.read_json("state/batch_status_upscale.json")
+  assert step_saved is not None
+  assert step_saved["step"] == "submit_upscale"
+  assert step_saved["status"] == "failed"
+  assert step_saved["phase"] == "failed"
+  assert step_saved["error"] == "upscale job quota exceeded"
+  assert step_saved["started_at"] == upscale_started_at[0]
+
+
+def test_cloud_run_dispatch_rollback_skips_newer_queued_dispatch(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+  """Verifies rollback skips a newer queued dispatch for the same step."""
+  bucket = FakeBucket("test-stage-bucket")
+  store = GcsRunStore(bucket=bucket, prefix="photosynthesis/runs/run-crj-newer")
+  newer_payload = {
+      "action": "probe",
+      "job_type": "probe",
+      "step": "probe",
+      "status": "queued",
+      "phase": "starting",
+      "started_at": "2099-01-01T00:00:00+00:00",
+      "message": "Newer queued probe dispatch.",
+  }
+
+  def _newer_dispatch_replaces_status_then_fail(request: Any) -> Any:
+    del request
+    store.write_json("state/worker_status.json", newer_payload)
+    raise RuntimeError("stale dispatch RPC timed out")
+
+  _install_fake_run_v2(monkeypatch, _newer_dispatch_replaces_status_then_fail)
+  dispatcher = JobDispatcher(
+      project="test-proj",
+      region="us-central1",
+      cloud_run_job_name="photosynthesis-worker",
+      enable_cloud_run_jobs=True,
+  )
+
+  with pytest.raises(RuntimeError, match="stale dispatch RPC timed out"):
+    dispatcher.dispatch(
+        action="probe",
+        run_id="run-crj-newer",
+        store=store,
+        payload={},
+        sync=False,
+    )
+
+  assert store.read_json("state/worker_status.json") == newer_payload
+
+
+def test_cloud_run_dispatch_rollback_gcs_error_logged_without_masking(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+  """Verifies secondary GCS rollback failure logs warning and keeps origin."""
+  bucket = FakeBucket("test-stage-bucket")
+  store = GcsRunStore(
+      bucket=bucket, prefix="photosynthesis/runs/run-crj-gcs-err"
+  )
+  orig_write = store.write_json_if_generation_match
+
+  def _fail_global_rollback_then_raise(request: Any) -> Any:
+    del request
+
+    def _flaky_write(rel_path: str, payload: Any, generation: int) -> bool:
+      if rel_path == "state/worker_status.json":
+        raise OSError("secondary GCS 503 during rollback")
+      return orig_write(rel_path, payload, generation=generation)
+
+    monkeypatch.setattr(store, "write_json_if_generation_match", _flaky_write)
+    raise RuntimeError("primary run_job failure")
+
+  _install_fake_run_v2(monkeypatch, _fail_global_rollback_then_raise)
+  dispatcher = JobDispatcher(
+      project="test-proj",
+      region="us-central1",
+      cloud_run_job_name="photosynthesis-worker",
+      enable_cloud_run_jobs=True,
+  )
+
+  with caplog.at_level(logging.WARNING, logger=job_runner.logger.name):
+    with pytest.raises(RuntimeError, match="primary run_job failure"):
+      dispatcher.dispatch(
+          action="submit_upscale",
+          run_id="run-crj-gcs-err",
+          store=store,
+          payload={},
+          sync=False,
+      )
+
+  assert any(
+      "state/worker_status.json" in record.getMessage()
+      and "submit_upscale" in record.getMessage()
+      for record in caplog.records
+  )
+  # The global write failure did not block rolling back the per-step file.
+  step_saved = store.read_json("state/batch_status_upscale.json")
+  assert step_saved is not None
+  assert step_saved["status"] == "failed"
+  assert step_saved["error"] == "primary run_job failure"
+
+
+def test_cloud_run_dispatch_rollback_skips_clobber_on_concurrent_update(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+  """Verifies TOCTOU update between rollback read and write is preserved."""
+  bucket = FakeBucket("test-stage-bucket")
+  store = GcsRunStore(
+      bucket=bucket, prefix="photosynthesis/runs/run-crj-toctou"
+  )
+  orig_read = store.read_json_with_generation
+  concurrent_worker_payload: dict[str, Any] = {}
+
+  def _timeout_with_concurrent_progress_during_rollback(request: Any) -> Any:
+    del request
+
+    def _racy_read(
+        rel_path: str, default: Any = None
+    ) -> tuple[Any, int | None]:
+      state, generation = orig_read(rel_path, default=default)
+      if rel_path == "state/worker_status.json" and isinstance(state, dict):
+        # Simulate worker advancing state after rollback read but before write.
+        concurrent_worker_payload.update({
+            "action": "submit_upscale",
+            "job_type": "submit_upscale",
+            "step": "submit_upscale",
+            "status": "running",
+            "phase": "staging_sources",
+            "started_at": state["started_at"],
+            "message": "Worker started concurrently.",
+        })
+        store.write_json(rel_path, concurrent_worker_payload)
+      return state, generation
+
+    monkeypatch.setattr(store, "read_json_with_generation", _racy_read)
+    raise TimeoutError("client RPC deadline exceeded")
+
+  _install_fake_run_v2(
+      monkeypatch, _timeout_with_concurrent_progress_during_rollback
+  )
+  dispatcher = JobDispatcher(
+      project="test-proj",
+      region="us-central1",
+      cloud_run_job_name="photosynthesis-worker",
+      enable_cloud_run_jobs=True,
+  )
+
+  with caplog.at_level(logging.WARNING, logger=job_runner.logger.name):
+    with pytest.raises(TimeoutError, match="client RPC deadline exceeded"):
+      dispatcher.dispatch(
+          action="submit_upscale",
+          run_id="run-crj-toctou",
+          store=store,
+          payload={},
+          sync=False,
+      )
+
+  # Global status advanced concurrently and must not be clobbered or warn.
+  assert store.read_json("state/worker_status.json") == (
+      concurrent_worker_payload
+  )
+  assert not caplog.records
+  # Unmodified per-step file is still rolled back to failed.
+  step_saved = store.read_json("state/batch_status_upscale.json")
+  assert step_saved is not None
+  assert step_saved["status"] == "failed"
+  assert step_saved["error"] == "client RPC deadline exceeded"
 
 
 def test_extract_batch_console_urls_preserves_shard_zero_and_builds_links():
