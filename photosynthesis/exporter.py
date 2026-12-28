@@ -22,6 +22,7 @@ from collections.abc import Callable
 import concurrent.futures as cf
 import csv
 import datetime
+import hashlib
 import io
 import json
 import logging
@@ -587,6 +588,7 @@ def poll_and_unpack_batch_step(
                 "target_h": _th,
                 "fit_mode": _fmode,
                 "prompt_hash": str(t.get("prompt_hash") or ""),
+                "jpeg_sha256": "",
                 "in_tokens": 0,
                 "out_tokens": 0,
                 "cost_usd": 0.0,
@@ -601,6 +603,7 @@ def poll_and_unpack_batch_step(
         jpeg_bytes, _ = resize_image_bytes_to_jpeg(
             raw_bytes, _tw, _th, fit_mode=_fmode, quality=92
         )
+        jpeg_sha256 = hashlib.sha256(jpeg_bytes).hexdigest()
 
         in_tok, out_tok, total_req_usd = compute_usage_cost(
             usage, _model, _tw, _th, is_batch=True
@@ -621,6 +624,7 @@ def poll_and_unpack_batch_step(
               "target_h": _th,
               "fit_mode": _fmode,
               "prompt_hash": str(t.get("prompt_hash") or ""),
+              "jpeg_sha256": jpeg_sha256,
               "in_tokens": in_tok if idx_t == 0 else 0,
               "out_tokens": out_tok if idx_t == 0 else 0,
               "cost_usd": round(total_req_usd if idx_t == 0 else 0.0, 6),
@@ -643,6 +647,7 @@ def poll_and_unpack_batch_step(
                 "target_h": _th,
                 "fit_mode": _fmode,
                 "prompt_hash": str(t.get("prompt_hash") or ""),
+                "jpeg_sha256": "",
                 "in_tokens": 0,
                 "out_tokens": 0,
                 "cost_usd": 0.0,
@@ -763,7 +768,9 @@ def export_chunked_zips_to_gcs(
     if rel and gp.startswith("gs://"):
       safe_rel = validate_archive_subpath(rel)
       sig_meta = (
-          f"{rec.get('model', '')}|{rec.get('source', '')}|"
+          f"{rec.get('model') or ''}|{rec.get('source') or ''}|"
+          f"{rec.get('fit_mode') or ''}|{rec.get('prompt_hash') or ''}|"
+          f"{rec.get('jpeg_sha256') or ''}|"
           f"{rec.get('in_tokens', 0)}|{rec.get('out_tokens', 0)}"
       )
       rel_to_entry[safe_rel] = (gp, sig_meta)

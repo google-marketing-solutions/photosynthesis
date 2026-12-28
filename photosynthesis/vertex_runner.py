@@ -16,6 +16,7 @@
 from collections import Counter
 from collections.abc import Callable
 import concurrent.futures as cf
+import hashlib
 import io
 import json
 import logging
@@ -619,6 +620,7 @@ def run_upscale_pilot(
         store.save_pilot_jpeg(jpeg_bytes, pilot_rel)
         final_rel = f"main_upscaled/{sid}_{target_w}x{target_h}.jpg"
         gcs_uri = store.save_final_jpeg(jpeg_bytes, final_rel)
+        jpeg_sha256 = hashlib.sha256(jpeg_bytes).hexdigest()
 
         total_cost += usd
         total_in_tok += in_tok
@@ -637,6 +639,7 @@ def run_upscale_pilot(
             "target_h": target_h,
             "fit_mode": fit_mode,
             "prompt_hash": prompt_hash,
+            "jpeg_sha256": jpeg_sha256,
             "in_tokens": in_tok,
             "out_tokens": out_tok,
             "cost_usd": round(usd, 6),
@@ -959,6 +962,7 @@ def run_generation_pilot(
           )
           store.save_pilot_jpeg(jpeg_bytes, pilot_rel)
           gcs_uri = store.save_final_jpeg(jpeg_bytes, planned_asset.final_rel)
+          jpeg_sha256 = hashlib.sha256(jpeg_bytes).hexdigest()
 
           total_cost += usd
           total_in_tok += in_tok
@@ -977,6 +981,7 @@ def run_generation_pilot(
               "target_h": target_h,
               "fit_mode": fit_mode,
               "prompt_hash": short_sha(planned_asset.prompt, 16),
+              "jpeg_sha256": jpeg_sha256,
               "in_tokens": in_tok,
               "out_tokens": out_tok,
               "cost_usd": round(usd, 6),
@@ -1226,9 +1231,8 @@ def run_lanczos_batch(
     try:
       src_im = download_pil_rgb(spec["image_link"], sess, check_dns=check_dns)
       final_im = fit_to_target(src_im, target_w, target_h, fit_mode)
-      gcs_uri = store.save_final_jpeg(
-          _encode_jpeg_bytes(final_im, quality=92), spec["rel_subpath"]
-      )
+      jpeg_bytes = _encode_jpeg_bytes(final_im, quality=92)
+      gcs_uri = store.save_final_jpeg(jpeg_bytes, spec["rel_subpath"])
       rec = {
           "task_key": spec["task_key"],
           "id": spec["id"],
@@ -1241,6 +1245,8 @@ def run_lanczos_batch(
           "target_w": target_w,
           "target_h": target_h,
           "fit_mode": fit_mode,
+          "prompt_hash": "",
+          "jpeg_sha256": hashlib.sha256(jpeg_bytes).hexdigest(),
           "in_tokens": 0,
           "out_tokens": 0,
           "cost_usd": 0.0,
@@ -1260,6 +1266,8 @@ def run_lanczos_batch(
           "target_w": target_w,
           "target_h": target_h,
           "fit_mode": fit_mode,
+          "prompt_hash": "",
+          "jpeg_sha256": "",
           "in_tokens": 0,
           "out_tokens": 0,
           "cost_usd": 0.0,
