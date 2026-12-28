@@ -16,8 +16,10 @@
 import argparse
 import json
 import os
+import pathlib
 import sys
 import time
+from typing import Any
 import uuid
 
 from photosynthesis.exporter import collect_status_and_export
@@ -46,9 +48,10 @@ from photosynthesis.vertex_runner import run_lanczos_batch
 from photosynthesis.vertex_runner import run_upscale_pilot
 
 
-def _load_local_csv(path: str) -> list[dict[str, str]]:
-  with open(path, "rb") as fh:
-    return parse_csv_bytes(fh.read())
+def _load_local_csv(path: str | os.PathLike[str]) -> list[dict[str, Any]]:
+  file_path = pathlib.Path(path)
+  with file_path.open("rb") as fh:
+    return parse_csv_bytes(fh.read(), filename=file_path.name)
 
 
 def _cmd_validate(args: argparse.Namespace) -> int:

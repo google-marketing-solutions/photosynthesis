@@ -686,7 +686,7 @@ def create_app(
       content = b"".join(chunks)
       validate_csv_upload(file.filename, content)
       try:
-        rows = parse_csv_bytes(content)
+        rows = parse_csv_bytes(content, filename=file.filename)
       except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
       safe_filename = os.path.basename(file.filename.replace("\\", "/")).strip()

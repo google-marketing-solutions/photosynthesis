@@ -959,3 +959,47 @@ def test_global_prompts_crud_rerouting_and_reset(monkeypatch):
   assert probing_save.status_code == 200
   assert probing_save.json()["run"] is None
   assert probing_save.json()["run_refresh_skipped"] == "probing"
+
+
+def test_tsv_upload_validate_and_create_run(monkeypatch):
+  """Verifies /api/validate and /api/runs parse and persist .tsv uploads."""
+  _mock_probe_dims(monkeypatch)
+  client, _, _ = _build_test_client()
+  tsv_bytes = (
+      b"\xef\xbb\xbfid\ttitle\tgoogle_product_category\timage_link\n"
+      b"SKU-1\tChair, Oak\t436\thttps://example.com/chair.jpg\n"
+  )
+
+  val_resp = client.post(
+      "/api/validate",
+      files={"file": ("feed.tsv", tsv_bytes, "text/tab-separated-values")},
+  )
+  assert val_resp.status_code == 200
+  val_body = val_resp.json()["validation"]
+  assert val_body["valid"]
+  assert val_body["valid_rows"] == 1
+  assert val_body["matched_columns"]["id"] == "id"
+  assert val_body["matched_columns"]["image_link"] == "image_link"
+
+  create_resp = client.post(
+      "/api/runs",
+      files={"file": ("feed.tsv", tsv_bytes, "text/tab-separated-values")},
+      data={"auto_probe": "true"},
+  )
+  assert create_resp.status_code == 201
+  run = create_resp.json()["run"]
+  run_id = run["run_id"]
+  assert run["source_meta"]["filename"] == "feed.tsv"
+  input_rel = run["source_meta"]["input_artifact_path"]
+  assert input_rel.startswith("inputs/catalog_")
+  assert input_rel.endswith(".tsv")
+
+  detail = client.get(f"/api/runs/{run_id}").json()
+  assert detail["catalog_preview"][0]["id"] == "SKU-1"
+  assert detail["catalog_preview"][0]["title"] == "Chair, Oak"
+
+  dl = client.get(f"/api/runs/{run_id}/artifact/{input_rel}")
+  assert dl.status_code == 200
+  assert dl.content == tsv_bytes
+  assert dl.headers["Content-Type"].startswith("text/tab-separated-values")
+  assert "attachment" in dl.headers["Content-Disposition"]

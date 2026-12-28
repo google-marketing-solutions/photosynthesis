@@ -17,6 +17,7 @@ import csv
 import difflib
 import io
 import ipaddress
+import os
 import re
 from typing import Any
 from urllib.parse import urlparse
@@ -279,17 +280,62 @@ def build_sample_csv() -> str:
   return buf.getvalue()
 
 
-def parse_csv_bytes(content: bytes) -> list[dict[str, Any]]:
-  """Decodes UTF-8 CSV bytes into a list of row dicts."""
+def _strip_leading_blank_lines(text: str) -> str:
+  """Drops leading blank or whitespace-only lines while keeping header text."""
+  lines = text.splitlines(keepends=True)
+  for idx, line in enumerate(lines):
+    if line.strip():
+      return "".join(lines[idx:])
+  return ""
+
+
+def _detect_delimiter(text: str, filename: str | None = None) -> str:
+  """Selects ',' or tab delimiter from filename extension or header line."""
+  if filename:
+    base = os.path.basename(filename.replace("\\", "/")).strip()
+    _, ext = os.path.splitext(base.lower())
+    if ext == ".tsv":
+      return "\t"
+    if ext == ".csv":
+      return ","
+  header_line = text.splitlines()[0] if text else ""
+  if "\t" in header_line and (
+      "," not in header_line
+      or header_line.count("\t") >= header_line.count(",")
+  ):
+    return "\t"
+  return ","
+
+
+def parse_csv_bytes(
+    content: bytes, *, filename: str | None = None
+) -> list[dict[str, Any]]:
+  """Decodes UTF-8 CSV or TSV bytes into a list of row dicts.
+
+  Args:
+    content: Raw UTF-8 (optionally with BOM) encoded CSV or TSV bytes.
+    filename: Optional source filename or path used to infer the delimiter
+      (`.tsv` selects tab; `.csv` selects comma). When None or lacking a
+      `.csv`/`.tsv` extension, the delimiter is inferred from the first
+      non-empty header line.
+
+  Returns:
+    List of non-empty row dictionaries keyed by column header.
+
+  Raises:
+    ValueError: If `content` is not valid UTF-8.
+  """
   try:
     text = content.decode("utf-8-sig")
   except UnicodeDecodeError as exc:
     raise ValueError(
-        "CSV file must be UTF-8 encoded. Please re-export as UTF-8 CSV."
+        "CSV/TSV file must be UTF-8 encoded. Please re-export as UTF-8."
     ) from exc
-  if not text.strip():
+  cleaned = _strip_leading_blank_lines(text)
+  if not cleaned:
     return []
-  reader = csv.DictReader(io.StringIO(text))
+  delimiter = _detect_delimiter(cleaned, filename=filename)
+  reader = csv.DictReader(io.StringIO(cleaned, newline=""), delimiter=delimiter)
   if not reader.fieldnames:
     return []
   rows: list[dict[str, Any]] = []

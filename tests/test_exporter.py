@@ -438,6 +438,28 @@ def test_cli_validate_command(tmp_path):
   assert cli_main(["validate", "--input", str(csv_path)]) == 0
 
 
+def test_cli_validate_tsv_command(tmp_path, monkeypatch, capsys):
+  """Verifies CLI validate succeeds on a tab-delimited .tsv catalog file."""
+  from photosynthesis import cli as cli_mod
+  from photosynthesis.taxonomy import FALLBACK_L1_GPC_MAP
+
+  monkeypatch.setattr(
+      cli_mod, "load_public_gpc_taxonomy", lambda: dict(FALLBACK_L1_GPC_MAP)
+  )
+  tsv_path = tmp_path / "catalog.tsv"
+  tsv_path.write_text(
+      "id\ttitle\tgoogle_product_category\timage_link\n"
+      "SKU-1\tChair, Oak\t436\thttps://example.com/chair.jpg\n",
+      encoding="utf-8",
+  )
+  assert cli_mod.main(["validate", "--input", str(tsv_path)]) == 0
+  summary = json.loads(capsys.readouterr().out)
+  assert summary["valid"]
+  assert summary["valid_rows"] == 1
+  assert summary["matched_columns"]["id"] == "id"
+  assert summary["matched_columns"]["image_link"] == "image_link"
+
+
 def test_batch_step_enrichment_stages_timestamps_and_completion_stats():
   """Verifies batch polling enriches stage, timestamps, and completion stats."""
   bucket = FakeBucket("stage-bkt")

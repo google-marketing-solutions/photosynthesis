@@ -217,3 +217,86 @@ def test_validate_row_level_diagnostics():
   assert "DUPLICATE_SKU_ID" in codes_warn
   assert "EXCLUDE_MAIN_NO_REF_URL" in codes_warn
   assert "EMPTY_GPC_FALLBACK" in codes_warn
+
+
+@pytest.mark.parametrize(
+    "filename",
+    ["feed.tsv", "FEED.TSV", r"C:\exports\catalog.tsv"],
+)
+def test_parse_csv_bytes_tsv_with_filename_and_commas_in_fields(filename: str):
+  """Verifies .tsv parsing preserves commas inside fields across filename forms."""
+  tsv = (
+      "id\ttitle\tgoogle_product_category\timage_link\n"
+      "SKU-1\tChair, Oak, Set of 2\t436\thttps://example.com/chair.jpg\n"
+  ).encode("utf-8")
+  rows = parse_csv_bytes(tsv, filename=filename)
+  assert rows == [{
+      "id": "SKU-1",
+      "title": "Chair, Oak, Set of 2",
+      "google_product_category": "436",
+      "image_link": "https://example.com/chair.jpg",
+  }]
+  report = validate_and_normalize_rows(rows)
+  assert report.valid
+  assert report.valid_rows == 1
+  assert report.items[0].id == "SKU-1"
+  assert report.items[0].title == "Chair, Oak, Set of 2"
+  assert report.items[0].image_link == "https://example.com/chair.jpg"
+
+
+def test_parse_csv_bytes_tsv_autodetected_without_filename():
+  """Verifies tab-delimited headers are auto-detected when filename is omitted."""
+  tsv = (
+      "id\ttitle\timage_link\n"
+      "SKU-1\tChair, Oak\thttps://example.com/chair.jpg\n"
+  ).encode("utf-8")
+  rows = parse_csv_bytes(tsv)
+  assert rows == [{
+      "id": "SKU-1",
+      "title": "Chair, Oak",
+      "image_link": "https://example.com/chair.jpg",
+  }]
+  report = validate_and_normalize_rows(rows)
+  assert report.valid
+  assert report.valid_rows == 1
+
+
+@pytest.mark.parametrize("filename", [None, "feed.csv", "FEED.CSV"])
+def test_parse_csv_bytes_csv_with_tabs_in_body_stays_comma_delimited(
+    filename: str | None,
+):
+  """Verifies literal tabs in CSV body cells do not trigger TSV mode."""
+  csv_bytes = (
+      "id,title,image_link\n"
+      'SKU-1,"Oak\tChair\tDeluxe",https://example.com/chair.jpg\n'
+  ).encode("utf-8")
+  rows = parse_csv_bytes(csv_bytes, filename=filename)
+  assert rows == [{
+      "id": "SKU-1",
+      "title": "Oak\tChair\tDeluxe",
+      "image_link": "https://example.com/chair.jpg",
+  }]
+
+
+def test_parse_csv_bytes_tsv_with_utf8_bom_and_leading_blank_lines():
+  """Verifies UTF-8 BOM and leading blank lines parse cleanly for TSV feeds."""
+  tsv = (
+      b"\xef\xbb\xbf\r\n  \n\n"
+      b"id\ttitle\timage_link\r\n"
+      b"SKU-1\tChair, Oak\thttps://example.com/chair.jpg\r\n"
+  )
+  rows = parse_csv_bytes(tsv, filename="feed.tsv")
+  assert rows == [{
+      "id": "SKU-1",
+      "title": "Chair, Oak",
+      "image_link": "https://example.com/chair.jpg",
+  }]
+  # Also verify header auto-detection works with BOM + leading blank lines.
+  assert parse_csv_bytes(tsv) == rows
+
+
+def test_parse_csv_bytes_single_column_and_quotes_do_not_crash():
+  """Verifies single-column quoted inputs parse cleanly without sniffer errors."""
+  single_col = b'id\n"SKU-1"\n'
+  assert parse_csv_bytes(single_col) == [{"id": "SKU-1"}]
+  assert parse_csv_bytes(single_col, filename="feed.tsv") == [{"id": "SKU-1"}]
