@@ -301,6 +301,41 @@ def short_sha(text: str, length: int = 20) -> str:
   return hashlib.sha256(text.encode("utf-8")).hexdigest()[:length]
 
 
+_FILENAME_ID_MAX_LEN = 110
+_FILENAME_HASH_LEN = 20
+_FILENAME_HASH_SUFFIX_RE = re.compile(rf"_[0-9a-fA-F]{{{_FILENAME_HASH_LEN}}}$")
+
+
+def unique_filename_id(raw_id: str) -> str:
+  """Returns a traversal-free filename prefix that disambiguates lossy SKU IDs.
+
+  Clean ASCII SKU IDs that pass through `safe_filename_id` losslessly
+  (`str(raw_id) == safe_filename_id(raw_id)`) and do not end with the reserved
+  `_<20-hex>` suffix pattern are returned unchanged so existing filenames remain
+  stable. When sanitization alters, strips, collapses, or truncates `raw_id`
+  (such as punctuation like `'SKU/100'`, `'SKU:100'`, non-ASCII/CJK characters,
+  or IDs longer than 110 characters), or when a clean ID ends with a
+  `_<20-hex>` suffix, a deterministic 20-hex-character SHA-256 suffix of the
+  original `raw_id` is appended while keeping the total length within 110
+  characters so clean and hashed output namespaces stay disjoint.
+
+  Args:
+    raw_id: Raw catalog SKU identifier.
+
+  Returns:
+    Path-safe filename prefix (1-110 characters from `[A-Za-z0-9._-]`, never
+    containing `..` or leading/trailing `._-`).
+  """
+  raw = str(raw_id)
+  base = safe_filename_id(raw)
+  if raw == base and not _FILENAME_HASH_SUFFIX_RE.search(raw):
+    return base
+  max_prefix_len = _FILENAME_ID_MAX_LEN - _FILENAME_HASH_LEN - 1
+  prefix = base[:max_prefix_len].rstrip("._-") or "item"
+  digest = short_sha(raw, _FILENAME_HASH_LEN)
+  return f"{prefix}_{digest}"
+
+
 def compute_net_additional_angles(
     item: CatalogItem, generating_lifestyle: bool = True
 ) -> int:

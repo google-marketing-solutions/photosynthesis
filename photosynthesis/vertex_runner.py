@@ -41,9 +41,9 @@ from photosynthesis.models import MAX_REQUESTS_PER_BATCH_SHARD
 from photosynthesis.models import MODEL_FLASH_LITE
 from photosynthesis.models import MODEL_LANCZOS
 from photosynthesis.models import pick_vertex_image_size
-from photosynthesis.models import safe_filename_id
 from photosynthesis.models import short_sha
 from photosynthesis.models import to_iso_utc
+from photosynthesis.models import unique_filename_id
 from photosynthesis.models import utc_now_iso
 from photosynthesis.prober import download_pil_rgb
 from photosynthesis.prober import fit_to_target
@@ -537,7 +537,7 @@ def run_upscale_pilot(
   completed_normally = False
   try:
     for idx, item in enumerate(selected, start=1):
-      sid = safe_filename_id(item.id)
+      sid = unique_filename_id(item.id)
       short_title = _short_title(item.title)
       item_meta = {
           "sku_id": item.id,
@@ -786,7 +786,7 @@ def run_generation_pilot(
 
   planned: list[tuple[CatalogItem, list[_PlannedPilotAsset]]] = []
   for item in selected:
-    sid = safe_filename_id(item.id)
+    sid = unique_filename_id(item.id)
     jobs_to_run: list[_PlannedPilotAsset] = []
     if item.needs_lifestyle:
       jobs_to_run.append(
@@ -858,7 +858,7 @@ def run_generation_pilot(
   completed_normally = False
   try:
     for item, jobs_to_run in planned:
-      sid = safe_filename_id(item.id)
+      sid = unique_filename_id(item.id)
       short_title = _short_title(item.title)
       try:
         src_im = download_pil_rgb(item.image_link, sess, check_dns=check_dns)
@@ -1067,7 +1067,7 @@ def build_upscale_task_specs(
   default_prompt_hash = short_sha(UPSCALE_PROMPT, 16)
   specs: list[dict[str, Any]] = []
   for item in pool:
-    sid = safe_filename_id(item.id)
+    sid = unique_filename_id(item.id)
     specs.append({
         "task_key": f"{item.id}::main_upscale",
         "id": item.id,
@@ -1099,7 +1099,7 @@ def build_generation_task_specs(
 
   specs: list[dict[str, Any]] = []
   for item in eligible:
-    sid = safe_filename_id(item.id)
+    sid = unique_filename_id(item.id)
     is_builtin_profile = item.prompt_profile in CATEGORY_PROMPT_PROFILES
     if generate_lifestyle and item.needs_lifestyle:
       prompt = build_lifestyle_prompt(item, prompt_config)
