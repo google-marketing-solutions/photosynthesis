@@ -1149,6 +1149,65 @@ def build_generation_task_specs(
   return specs
 
 
+def _supersede_upscale_batch_state(
+    store: GcsRunStore,
+    superseded_by: str = MODEL_LANCZOS,
+) -> int:
+  """Archives stale Step 2B Gemini batch jobs when Lanczos takes over.
+
+  When a run previously submitted a Gemini Platform Batch job for
+  `step4_upscale` and later executes `$0.00` Pillow Lanczos, leaving non-empty
+  `jobs` in `state/step4_upscale_batch_state.json` keeps
+  `poll_and_unpack_batch_step` and `collect_status_and_export` blocked on stale
+  `JOB_STATE_RUNNING` or `JOB_STATE_FAILED` shards and lets late-finishing
+  Gemini shards overwrite Lanczos JPEGs.
+
+  Archiving prior `jobs` into `superseded_jobs` and clearing `jobs` to `[]`
+  transitions persisted batch state to `not_submitted` without modifying
+  historical cost entries in `results/step4_upscale_results.jsonl`. When no
+  batch state file exists or `jobs` is already empty, this is a no-op so
+  pure-Lanczos runs never create a spurious batch state file.
+
+  Args:
+    store: Backing GCS run store.
+    superseded_by: Execution mode superseding the prior Gemini batch jobs.
+
+  Returns:
+    Number of prior job entries archived into `superseded_jobs`.
+  """
+  state_rel = "state/step4_upscale_batch_state.json"
+  existing_state = store.read_json(state_rel)
+  if not isinstance(existing_state, dict):
+    return 0
+  prior_jobs = existing_state.get("jobs")
+  if not isinstance(prior_jobs, list) or not prior_jobs:
+    return 0
+
+  superseded_at = utc_now_iso()
+  existing_superseded = existing_state.get("superseded_jobs")
+  superseded_history: list[dict[str, Any]] = (
+      list(existing_superseded) if isinstance(existing_superseded, list) else []
+  )
+  for job in prior_jobs:
+    archived_job = dict(job) if isinstance(job, dict) else {"raw_job": job}
+    archived_job["superseded_at"] = superseded_at
+    archived_job["superseded_by"] = superseded_by
+    superseded_history.append(archived_job)
+
+  updated_state = dict(existing_state)
+  updated_state["jobs"] = []
+  updated_state["superseded_jobs"] = superseded_history
+  updated_state["superseded_at"] = superseded_at
+  updated_state["superseded_by"] = superseded_by
+  store.write_json(state_rel, updated_state)
+  logger.info(
+      "Superseded %d stale step4_upscale batch job(s) with %s.",
+      len(prior_jobs),
+      superseded_by,
+  )
+  return len(prior_jobs)
+
+
 def run_lanczos_batch(
     task_specs: list[dict[str, Any]],
     store: GcsRunStore,
@@ -1162,6 +1221,13 @@ def run_lanczos_batch(
     progress_cb: Callable[[dict[str, Any]], None] | None = None,
 ) -> dict[str, Any]:
   """Runs $0.00 Pillow Lanczos resizing concurrently and saves results to GCS.
+
+  Because Step 2B batch state (`state/step4_upscale_batch_state.json`) is
+  run-global, any non-empty prior Gemini batch `jobs` are archived into
+  `superseded_jobs` and cleared to `[]` across both the normal processing path
+  and the all-reused (`not todo`) fast-path (including `retry_failed_only` runs)
+  while preserving historical cost records in
+  `results/step4_upscale_results.jsonl`.
 
   Args:
     task_specs: Main image upscaling task specifications.
@@ -1178,7 +1244,8 @@ def run_lanczos_batch(
       `message`, `current`, `total`); passing None disables progress events.
 
   Returns:
-    Summary dictionary with reused, succeeded, error counts, and elapsed time.
+    Summary dictionary with reused, succeeded, error counts, elapsed time, and
+    superseded prior Gemini batch job count.
   """
   reusable = (
       set()
@@ -1189,6 +1256,7 @@ def run_lanczos_batch(
   )
   todo = [t for t in task_specs if t["task_key"] not in reusable]
   if not todo:
+    superseded_count = _supersede_upscale_batch_state(store)
     if progress_cb is not None:
       progress_cb({
           "phase": "lanczos_upscaling",
@@ -1208,6 +1276,7 @@ def run_lanczos_batch(
         "ok_count": 0,
         "error_count": 0,
         "cost_usd": 0.0,
+        "superseded_batch_jobs": superseded_count,
     }
 
   t0 = time.perf_counter()
@@ -1294,6 +1363,7 @@ def run_lanczos_batch(
     list(executor.map(_resize_one, todo))
 
   store.upsert_results_jsonl("step4_upscale", records)
+  superseded_count = _supersede_upscale_batch_state(store)
   ok_cnt = sum(1 for r in records if r["status"] == "ok")
   return {
       "mode": MODEL_LANCZOS,
@@ -1304,6 +1374,7 @@ def run_lanczos_batch(
       "error_count": len(records) - ok_cnt,
       "wall_sec": round(time.perf_counter() - t0, 2),
       "cost_usd": 0.0,
+      "superseded_batch_jobs": superseded_count,
   }
 
 
@@ -1590,6 +1661,13 @@ def build_and_submit_vertex_batch(
       "manifest_rel": manifest_rel,
       "jobs": all_jobs,
   }
+  existing_superseded = (
+      existing_state.get("superseded_jobs")
+      if isinstance(existing_state, dict)
+      else None
+  )
+  if isinstance(existing_superseded, list) and existing_superseded:
+    state_payload["superseded_jobs"] = list(existing_superseded)
   store.write_json(state_rel, state_payload)
   return {
       "already_submitted": False,
